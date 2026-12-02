@@ -360,7 +360,6 @@ final class Bench {
             given(reply)
         }
         let patience = (request["do"] as? String) == "wait" ? (request["seconds"] as? Double ?? 30) + 5 :
-            (request["do"] as? String) == "agent" && (request["action"] as? String) == "run" ? (request["seconds"] as? Double ?? 300) :
             (request["do"] as? String) == "import-file" ? (request["timeout"] as? Double ?? 120) : 25
         DispatchQueue.main.asyncAfter(deadline: .now() + patience) { answer(["error": "no answer within \(Int(patience)) s"]) }
         // --window N: the Nth window's browser, oldest first; the first

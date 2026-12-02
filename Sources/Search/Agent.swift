@@ -10,8 +10,9 @@ import WebKit
 // The same shape is given here to the bench's tabs, which already live
 // apart from yours: at the end of the row, marked with a flask, never
 // selected for you, never in the session or the history, gone when the
-// script says so. An agent — a script of yours, a model through `agent run`,
-// anything that can speak a line of JSON to the bench's socket — asks for
+// script says so. An agent — a script of yours, an agent CLI through the
+// bridge (Sources/SearchMCP), anything that can speak a line of JSON to the
+// bench's socket — asks for
 //
 //   pages      the bench's tabs, each with a label of its own (p1, p2 …)
 //   open       a new one, labelled
@@ -20,9 +21,10 @@ import WebKit
 //   read       the words at a ref, its value, where a link goes
 //   wait       until something is there, or the page has loaded, or an address
 //   close      one of its own, gone (by label or id, like every verb here)
-//   run        a task in plain words, carried out by the model the AI add-on
-//              is set to (or a provider named in the request), one act at a
-//              time, each answered with the next snapshot
+//
+// What the verbs do not do is think: no model is asked anything here. The
+// agent is the one on the other end of the socket — Claude Code, Codex, a
+// script of yours — and this is only the hands it works the page with.
 //
 // Nothing here touches a tab that is not the bench's. The switch is the
 // bench's own — Settings › General › Let a script drive Search — and every
@@ -152,11 +154,8 @@ enum Agent {
             labels[tab.id] = nil
             answer(["closed": 1])
 
-        case "run":
-            run(request, browser: browser, tab: pick(), answer: answer)
-
         default:
-            answer(["error": "agent needs an action: pages, open, label, snapshot, act, read, wait, close or run"])
+            answer(["error": "agent needs an action: pages, open, label, snapshot, act, read, console, wait or close"])
         }
     }
 
@@ -250,319 +249,6 @@ enum Agent {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             poll(until: limit, check: check, then)
         }
-    }
-
-    // MARK: - a task in plain words
-
-    /// What the model is told it is and has. One line back, always: an act,
-    /// or the answer. Plain text, so every provider answers it — the apps on
-    /// this Mac included — and no tool-calling wire format is needed.
-    /// How much of a table's rows or a list's items one read carries: a
-    /// reply the model can read whole, and enough of a table to work from.
-    /// What doesn't fit is said — how many rows were left — so a read that
-    /// came back short is known to be short, not taken for the whole.
-    static let readful = 3000
-
-    private static let system = """
-        You are an agent driving a web browser. You see one page as a list of what it holds, \
-        each thing with a kind, a name and a number (@n). Reply with exactly ONE line and nothing else:
-
-        ACT VERB TARGET [TEXT]   to act on the page
-        ANSWER TEXT              when the task is done, saying what was found or done
-        HUMAN WORDS              when what's left is only a person's to do, saying what's needed of them
-
-        Verbs: click, fill, press, select, check, uncheck, hover, scroll, read, clear, console — \
-        TARGET a number from the list (@12), text=Words on the thing, css=a selector, \
-        or loc=role:button[name='Sign in']. fill and select take the TEXT that follows; \
-        press takes a key (Enter, Tab, Escape, ArrowDown). read puts what it found in your \
-        next view — a table as its rows, a list as its items. console takes a count of lines \
-        (ACT console 30) — the page's own story: its console, its errors, its network. \
-        goto takes an address. wait TARGET pauses until it is there.
-
-        Take one act at a time. Prefer a number from the list you were just shown. \
-        If the list is stale — a number no longer there — say ACT snapshot and you will \
-        be shown the page again.
-
-        A password, a code from another place, a payment, a puzzle only a person can \
-        read — say HUMAN and the task stops there — never pretend it was done, and never \
-        spend steps on what only a person can do. Not for what's merely hard: a thing \
-        you can't find is not a person's to do — keep looking until the steps run out.
-        """
-
-    /// The loop of `agent run`: a task in words, a tab to do it in, a model
-    /// to carry it out. Each of the model's acts is done, and the next
-    /// snapshot is its answer; when it answers in words, the task is done.
-    private static func run(
-        _ request: [String: Any], browser: Browser, tab picked: Tab?, answer: @escaping ([String: Any]) -> Void
-    ) {
-        guard let task = request["task"] as? String, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            answer(["error": "run needs a task"]); return
-        }
-        // Who carries it out: the provider named, or the one the AI add-on is
-        // set to. The add-on off, or held back from this build, and there is
-        // no one to ask — the page's side of this surface still answers to a
-        // script of your own.
-        let prefs = browser.prefs
-        let provider = (request["provider"] as? String).flatMap(AIProvider.init(rawValue:)) ?? prefs.aiProvider
-        guard let provider else {
-            answer(["error": "no model to carry this out — Settings › AI, or provider in the request"]); return
-        }
-        if !Store.testing {
-            guard AI.shipped, prefs.ai else {
-                answer(["error": "the AI add-on is off — turn it on in Settings › AI, or drive the page yourself with snapshot and act"]); return
-            }
-        }
-        let model = request["model"] as? String ?? provider.defaultModel
-        let key = AIKeys.key(for: provider) ?? ""
-        guard provider.isLocal || !key.isEmpty else {
-            answer(["error": "no key for \(provider.name) — Settings › AI"]) 
-            return
-        }
-        let steps = min(max(request["steps"] as? Int ?? 12, 1), 40)
-
-        // A tab of the bench's: the one asked for, or a fresh blank page.
-        let tab: Tab
-        if let picked { tab = picked } else {
-            tab = browser.benchOpen(URL(string: "about:blank")!)
-            Bench.shared.house(tab)
-            labels[tab.id] = nextLabel(in: browser)
-        }
-
-        Run(provider: provider, model: model, key: key, steps: steps, tab: tab, task: task, answer: answer).start()
-    }
-
-    /// The model's whole answer, gathered from its stream.
-    private static func model(
-        _ provider: AIProvider, model: String, key: String, messages: [AIMessage],
-        then: @escaping (Result<String, Error>) -> Void
-    ) {
-        Task { @MainActor in
-            var said = ""
-            do {
-                let stream = AIClient.shared.stream(
-                    provider, model: model, system: system, messages: messages, key: key
-                )
-                // The bench's one-line protocol: the answer's words, gathered
-                // as they come.
-                for try await piece in stream { said += piece }
-                then(.success(said))
-            } catch {
-                then(.failure(error))
-            }
-        }
-    }
-
-    /// One `agent run` in flight: what has been said and done so far, and
-    /// the bench's answer when it is over.
-    @MainActor
-    private final class Run {
-        let provider: AIProvider
-        let model: String
-        let key: String
-        let steps: Int
-        let tab: Tab
-        let task: String
-        let answer: ([String: Any]) -> Void
-        var messages: [AIMessage] = []
-        var step = 0
-
-        init(
-            provider: AIProvider, model: String, key: String, steps: Int, tab: Tab, task: String,
-            answer: @escaping ([String: Any]) -> Void
-        ) {
-            self.provider = provider
-            self.model = model
-            self.key = key
-            self.steps = steps
-            self.tab = tab
-            self.task = task
-            self.answer = answer
-        }
-
-        func start() { observe() }
-
-        /// The page again, for the model to see.
-        func observe() {
-            Bench.shared.house(tab)
-            Agent.ask(tab, ["op": "snapshot", "full": false]) { page in
-                let tree = (page["tree"] as? String ?? "").prefix(6000)
-                var view = "THE PAGE HOLDS:\n\(tree)"
-                if tree.isEmpty, let failure = page["error"] as? String { view = "The page said: \(failure)" }
-                self.messages.append(AIMessage(
-                    role: .user,
-                    text: "TASK: \(self.task)\n\nPAGE \(self.tab.address?.absoluteString ?? "") — \(self.tab.title)\n\(view)"
-                ))
-                self.think()
-            }
-        }
-
-        func think() {
-            step += 1
-            guard step <= steps else {
-                finish(note: "ran out of steps (\(steps))")
-                return
-            }
-            Agent.model(provider, model: model, key: key, messages: messages) { result in self.carry(result) }
-        }
-
-        func carry(_ result: Result<String, Error>) {
-            switch result {
-            case .failure(let error):
-                answer(["error": error.localizedDescription, "steps": step - 1, "tab": Bench.short(tab)])
-            case .success(let said):
-                guard let act = Agent.parse(said) else {
-                    answer([
-                        "error": "the model said no act and no answer", "said": String(said.prefix(400)),
-                        "steps": step - 1, "tab": Bench.short(tab),
-                    ])
-                    return
-                }
-                messages.append(AIMessage(role: .assistant, text: act.line))
-                if let words = act.answer {
-                    var out: [String: Any] = [
-                        "answer": words, "steps": step, "tab": Bench.short(tab),
-                        "url": tab.address?.absoluteString ?? "", "title": tab.title,
-                    ]
-                    if let label = Agent.label(of: tab) { out["label"] = label }
-                    answer(out)
-                    return
-                }
-                // What's left is only a person's to do: said, and the run
-                // ends there — not a failure and not an answer, a hand
-                // given back, with the page left where the person can take
-                // it from.
-                if let words = act.human {
-                    var out: [String: Any] = [
-                        "human": words, "steps": step, "tab": Bench.short(tab),
-                        "url": tab.address?.absoluteString ?? "", "title": tab.title,
-                    ]
-                    if let label = Agent.label(of: tab) { out["label"] = label }
-                    answer(out)
-                    return
-                }
-                // One act, then the page again.
-                switch act.verb {
-                case "goto":
-                    guard let url = Address.url(from: act.target) else {
-                        tell("goto needs an address, not \(act.target)")
-                        return
-                    }
-                    tab.go(to: url)
-                    let limit = Date().addingTimeInterval(15)
-                    Agent.poll(until: limit, check: { !self.tab.loading && self.tab.address != nil }) { _ in
-                        self.observe()
-                    }
-                case "wait":
-                    let until = Date().addingTimeInterval(5)
-                    Agent.poll(tab, until: until, ["op": "present", "target": act.target]) { _ in self.observe() }
-                case "snapshot", "read", "console", "click", "fill", "press", "select", "check", "uncheck", "hover", "scroll", "clear", "focus":
-                    Bench.shared.house(tab)
-                    // Reading the page is its own ask of the page, not an act on it.
-                    let ask: [String: Any]
-                    if act.verb == "read" {
-                        ask = ["op": "read", "target": act.target]
-                    } else if act.verb == "console" {
-                        ask = ["op": "console", "count": Int(act.target) ?? 30]
-                    } else {
-                        ask = ["op": "act", "verb": act.verb, "target": act.target, "text": act.text]
-                    }
-                    Agent.ask(tab, ask) { done in
-                        var reply = ""
-                        if let failure = done["error"] as? String {
-                            reply = "the page refused: \(failure)"
-                        } else if act.verb == "console" {
-                            reply = "console:\n\(done["text"] ?? "")"
-                        } else if act.verb == "read" {
-                            // A table or a list comes as its shape, not its
-                            // flattened text — and the shape is what the
-                            // model asked for: the rows themselves, under
-                            // their header, as many as a reply carries. A
-                            // read that said "a table of 260 rows" and no
-                            // row is a read that found nothing.
-                            if let rows = done["rows"] as? [[String]] {
-                                let count = done["count"] as? Int ?? rows.count
-                                let held = done["more"] as? Int ?? 0
-                                let head = done["header"] as? [String] ?? []
-                                var lines: [String] = []
-                                if !head.isEmpty { lines.append(head.joined(separator: " | ")) }
-                                var spent = lines.first?.count ?? 0
-                                for row in rows {
-                                    let line = row.joined(separator: " | ")
-                                    if spent + line.count + 1 > Agent.readful, !lines.isEmpty { break }
-                                    lines.append(line)
-                                    spent += line.count + 1
-                                }
-                                let shown = lines.count - (head.isEmpty ? 0 : 1)
-                                let left = count - shown + held
-                                reply = "read: a table of \(count) rows"
-                                    + (held > 0 ? " (\(held) not shown)" : "")
-                                    + (head.isEmpty ? "" : ", header \(head.joined(separator: ", "))")
-                                    + "\n" + lines.joined(separator: "\n")
-                                    + (left > 0 ? "\n(\(left) rows not shown)" : "")
-                            } else if let items = done["items"] as? [String] {
-                                let count = done["count"] as? Int ?? items.count
-                                let held = done["more"] as? Int ?? 0
-                                var lines: [String] = []
-                                var spent = 0
-                                for item in items {
-                                    if spent + item.count + 1 > Agent.readful, !lines.isEmpty { break }
-                                    lines.append(item)
-                                    spent += item.count + 1
-                                }
-                                let left = count - lines.count + held
-                                reply = "read: a list of \(count) items"
-                                    + (held > 0 ? " (\(held) not shown)" : "")
-                                    + ": " + lines.joined(separator: " · ")
-                                    + (left > 0 ? "\n(\(left) items not shown)" : "")
-                            } else {
-                                reply = "read: \(done["text"] ?? "") value \(done["value"] ?? "") href \(done["href"] ?? "")"
-                            }
-                        } else {
-                            reply = "done"
-                        }
-                        self.messages.append(AIMessage(role: .user, text: reply))
-                        self.observe()
-                    }
-                default:
-                    tell("there is no verb \(act.verb)")
-                }
-            }
-        }
-
-        /// Words back to the model, then the page again.
-        func tell(_ words: String) {
-            messages.append(AIMessage(role: .user, text: words))
-            observe()
-        }
-
-        func finish(note: String) {
-            answer([
-                "answer": "", "note": note, "steps": step - 1, "tab": Bench.short(tab),
-                "url": tab.address?.absoluteString ?? "", "title": tab.title,
-            ])
-        }
-    }
-
-    /// The one line the model was asked for: `ACT VERB TARGET [TEXT…]`,
-    /// `ANSWER TEXT`, or `HUMAN WORDS`. Anything else is nothing.
-    private static func parse(_ said: String) -> (line: String, verb: String, target: String, text: String, answer: String?, human: String?)? {
-        for raw in said.split(separator: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            let words = line.split(separator: " ", maxSplits: 3).map(String.init)
-            if words.isEmpty { continue }
-            let head = words[0].lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ":"))
-            if head == "answer" {
-                return (line, "", "", "", words.count > 1 ? words[1...].joined(separator: " ") : "", nil)
-            }
-            if head == "human" {
-                return (line, "", "", "", nil, words.count > 1 ? words[1...].joined(separator: " ") : "")
-            }
-            if head == "act" || head == "action" {
-                guard words.count >= 3 else { continue }
-                return (line, words[1].lowercased(), words[2], words.count > 3 ? words[3] : "", nil, nil)
-            }
-        }
-        return nil
     }
 
     // MARK: - the page's side

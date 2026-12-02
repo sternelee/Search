@@ -105,9 +105,6 @@
     ./bench agent close ID            one of the agent's pages, closed — by label or id
     ./bench agent wait ID [SECONDS] | target T | text T | url U
                                        until the page has loaded, or a target is there, or words appear, or an address
-    ./bench agent run [ID] [--provider P] [--model M] [--steps N] TASK
-                                       a task in words, carried out by a model one act at a time, each act
-                                       answered with the next snapshot — the AI add-on's provider, or one named
                                        test run: the AI add-on's requests, against a stand-in on this Mac;
                                        what of a page would go to the model, and an answer checked against it
     ./bench answer once|always|no|screen|window|noscreen
@@ -659,7 +656,7 @@ def main(argv):
     elif verb == "agent":
         usage = ("usage: bench agent pages | open URL [AS] | label ID AS | snapshot ID [full] | "
                  "act ID VERB TARGET [TEXT] | read ID TARGET | close ID | "
-                 "wait ID [SECONDS | target T | text T | url U] | run [ID] [--provider P] [--model M] [--steps N] TASK")
+                 "wait ID [SECONDS | target T | text T | url U] | console ID [COUNT]")
         if not args: sys.exit(usage)
         request["action"] = args[0]
         if args[0] == "pages" and len(args) == 1: pass
@@ -688,16 +685,11 @@ def main(argv):
             elif len(args) == 3 and args[2].replace(".", "", 1).isdigit(): request["seconds"] = float(args[2])
             elif len(args) == 4 and args[2] in ("target", "text", "url"): request[args[2]] = args[3]
             else: sys.exit(usage)
-        elif args[0] == "run" and len(args) >= 2:
-            rest = args[1:]
-            if rest and not rest[0].startswith("-"): request["id"] = rest.pop(0)
-            while rest and rest[0].startswith("-"):
-                flag = rest.pop(0)
-                if flag in ("--provider", "--model") and rest: request[flag[2:]] = rest.pop(0)
-                elif flag == "--steps" and rest: request["steps"] = int(rest.pop(0))
-                else: sys.exit(usage)
-            if not rest: sys.exit(usage)
-            request["task"] = " ".join(rest)
+        elif args[0] == "console" and len(args) in (2, 3):
+            request["id"] = args[1]
+            if len(args) == 3:
+                if not args[2].isdigit(): sys.exit(usage)
+                request["count"] = int(args[2])
         else: sys.exit(usage)
     elif verb == "answer":
         if args not in (["once"], ["always"], ["no"], ["screen"], ["window"], ["noscreen"]):
@@ -740,10 +732,6 @@ def main(argv):
                 print(f"{page.get('label') or '—':>4}  {page['id']}  {clean(page.get('title')) or '—'}  {clean(page.get('url'))}{state}")
         elif action == "snapshot":
             print(answer.get("snapshot", ""))
-        elif action == "run":
-            if answer.get("note"): print("note: " + str(answer["note"]), file=sys.stderr)
-            print(answer.get("answer") or "")
-            if answer.get("url"): print(clean(answer["url"]), file=sys.stderr)
         else:
             print(json.dumps(answer, ensure_ascii=False, indent=2))
     elif verb == "tabs":

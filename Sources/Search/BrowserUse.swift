@@ -16,7 +16,6 @@ import AppKit
 struct BrowserUseSettings: View {
     @ObservedObject var browser: Browser
     @ObservedObject var prefs: Preferences
-    @ObservedObject private var hub = MCPHub.shared
     @State private var shelf: [Skills.Listed] = []
 
     var body: some View {
@@ -28,7 +27,6 @@ struct BrowserUseSettings: View {
                 forCodex
             }
             skills
-            servers
             howItWorks
         }
         .onAppear { shelf = Skills.listed() }
@@ -243,28 +241,6 @@ struct BrowserUseSettings: View {
         )
     }
 
-    // MARK: - the servers, shown
-
-    private var servers: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Caption("MCP servers on this Mac")
-            Card {
-                ForEach(Array(hub.servers.enumerated()), id: \.element.id) { place, server in
-                    if place > 0 { Rule() }
-                    ServerRow(server: server, on: hub.enabled(server.config.name))
-                }
-                if hub.servers.isEmpty {
-                    Line(
-                        "No servers yet",
-                        "These are the tool-bearers the browser's own bot can call, added and switched in Settings › AI › MCP. They stay with the browser — the agent CLIs above get only the bridge"
-                    ) {
-                        EmptyView()
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: - the words
 
     private var howItWorks: some View {
@@ -332,21 +308,4 @@ struct BrowserUseSettings: View {
         }
     }
 
-    /// One server in the list: its own state, watched (a server that
-    /// connects while the page is open says so when it does).
-    private struct ServerRow: View {
-        @ObservedObject var server: MCPServer
-        let on: Bool
-
-        var body: some View {
-            Line(
-                server.config.name,
-                "\(server.state.words)\(server.config.url != nil ? " · over HTTP" : " · a program on this Mac")"
-            ) {
-                Image(systemName: on ? "checkmark.circle" : "pause.circle")
-                    .font(.system(size: 12))
-                    .foregroundStyle(on ? Palette.ink : Palette.faint)
-            }
-        }
-    }
 }

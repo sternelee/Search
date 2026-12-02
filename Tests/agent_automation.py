@@ -10,9 +10,6 @@ Nothing here makes, shows or brings forward a window.
 Two sides of the agent surface are checked:
   the hands    pages, labels, snapshot, act, read and wait — against a page
                of the test's own, with a form a model would be asked to fill
-  the carrier  `agent run` — a stand-in model on this Mac (bench ai-mock)
-               that says one act at a time, as the loop asks of it, until it
-               answers in words
 """
 
 import hashlib
@@ -103,10 +100,6 @@ document.getElementById('seen').addEventListener('click', function () {
 });
 </script></body></html>"""
 
-# The stand-in model: one line from the script a request at a time, in the
-# openAI way of streaming, over SSE. The script is the acts a model would
-# take to fill the form; each request carries all that has been said so far,
-# and the next line of it is the answer.
 # A page that talks: console lines, a thrown error, a fetch that comes
 # back 404 — the page's own story, kept where only the page can read it.
 TALK = """<!doctype html><html><head><title>talk</title></head><body style="font:14px system-ui;margin:40px">
@@ -127,11 +120,6 @@ x.send();
 setTimeout(function () { throw new Error('late trouble') }, 250);
 </script></body></html>"""
 
-script = []
-seen = []
-def said(reply):
-    body = json.dumps({"choices": [{"delta": {"content": reply}}]})
-    return f"data: {body}\n\ndata: [DONE]\n\n".encode()
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/form":
@@ -147,12 +135,6 @@ class H(BaseHTTPRequestHandler):
         else:
             body = f"<!doctype html><title>{self.path.strip('/')}</title><p>{self.path}".encode()
         self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        seen.append(json.loads(self.rfile.read(length) or b"{}"))
-        line = script.pop(0) if script else "ANSWER nothing left to do"
-        body = said(line)
-        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
 srv = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{srv.server_port}"
@@ -349,33 +331,6 @@ def case_hands(t):
     after = ag("snapshot", id="p1").get("snapshot", "")
     t.ok("a hidden form is not on the page", 'button "Sign up"' not in after, after)
 
-def case_carrier(t):
-    """a task in words, carried by a stand-in model"""
-    setup(); launch()
-    cmd({"do": "ai", "action": "mock", "url": f"http://127.0.0.1:{srv.server_port}/"})
-    opened = ag("open", url=f"{BASE}/form")
-    t.ok("the page is there", opened.get("label") == "p1", opened)
-    wait_load(t, "p1")
-
-    script.clear(); seen.clear()
-    script.extend([
-        "ACT fill css=#first Ada",
-        "ACT fill loc=role:textbox[name='Email'] ada@lovelace.dev",
-        "ACT select #month October",
-        "ACT check #terms",
-        "ACT click text=Sign up",
-        "ACT read css=#done",
-        "ANSWER signed up, as asked",
-    ])
-    done = ag("run", id="p1", provider="ollama", task="Sign the form up for Ada, ada@lovelace.dev, for October, agreeing")
-    t.ok("the task is carried out", done.get("answer") == "signed up, as asked", done)
-    t.ok("…in as many acts as the script had", done.get("steps") == 7, done)
-    asked = seen[-1]["messages"]
-    reading = next((m["content"] for m in asked if "read:" in m["content"]), "")
-    t.ok("the model was shown what it read", "Signed up Ada <ada@lovelace.dev> for October, agreed" in reading, reading)
-    task_seen = next(m["content"] for m in seen[0]["messages"] if m["role"] == "user")
-    t.ok("…and the task, with the page under it", task_seen.startswith("TASK: Sign the form up") and "THE PAGE HOLDS:" in task_seen, task_seen[:120])
-
 def case_shadow(t):
     """what the page holds in its own shadow, and what it holds under something"""
     setup(); launch()
@@ -475,33 +430,6 @@ def case_tables(t):
          and big.get("more") == 60 and big.get("header") == ["N"],
          {k: (v if k != "rows" else len(v)) for k, v in big.items()})
 
-    # The carrier shapes what the model is told of one: the shape, not a
-    # thousand words of flattened text.
-    cmd({"do": "ai", "action": "mock", "url": f"http://127.0.0.1:{srv.server_port}/"})
-    script.clear(); seen.clear()
-    script.extend(["ACT read css=#t", "ANSWER done"])
-    ag("run", id="p1", provider="ollama", task="read the table")
-    asked = seen[-1]["messages"]
-    reading = next((m["content"] for m in asked if "read:" in m["content"]), "")
-    t.ok("the model is told the shape of it, shortly",
-         "a table of 2 rows" in reading and "header Name, Where" in reading, reading)
-    # The rows themselves are the read: a reply that says "a table of 2
-    # rows" and no row has found nothing, whatever the count says.
-    t.ok("…and the rows themselves come with it, under their header",
-         "Name | Where" in reading and "Ada | home" in reading
-         and "Grace | away" in reading, reading)
-
-    # A table too long for one reply says how many rows it left — so a read
-    # that came back short is known to be short, and not taken for all of it.
-    script.clear(); seen.clear()
-    script.extend(["ACT read css=#big", "ANSWER done"])
-    ag("run", id="p1", provider="ollama", task="read the big table")
-    reading = next((m["content"] for m in seen[-1]["messages"] if "read:" in m["content"]), "")
-    t.ok("a table too long to tell whole carries its header and rows",
-         "header N" in reading and "row 0 | value 0" in reading, reading[:300])
-    t.ok("…and says how many rows it left out",
-         "rows not shown" in reading, reading[-200:])
-
 
 def case_talk(t):
     """the page's own story: console, errors, network"""
@@ -533,33 +461,6 @@ def case_talk(t):
          and "GET /missing → 404" in snap.get("snapshot", ""),
          snap.get("snapshot", "")[-400:])
 
-    # The carrier puts the story in the model's hands as its own verb.
-    cmd({"do": "ai", "action": "mock", "url": f"http://127.0.0.1:{srv.server_port}/"})
-    script.clear(); seen.clear()
-    script.extend(["ACT console 40", "ANSWER done"])
-    ag("run", id="p1", provider="ollama", task="what has the page said of itself")
-    asked = seen[-1]["messages"]
-    heard = next((m["content"] for m in asked if "console:" in m["content"]), "")
-    t.ok("the model hears the page's own story",
-         "boom" in heard and "GET /missing → 404" in heard, heard)
-
-
-def case_human(t):
-    """a task that ends where only a person can go on"""
-    setup(); launch()
-    cmd({"do": "ai", "action": "mock", "url": f"http://127.0.0.1:{srv.server_port}/"})
-    ag("open", url=f"{BASE}/form")
-    wait_load(t, "p1")
-
-    script.clear(); seen.clear()
-    script.extend(["HUMAN the sign-in wants its password"])
-    done = ag("run", id="p1", provider="ollama", task="sign me in")
-    t.ok("the run ends in a person's hands, not its steps burned",
-         done.get("human") == "the sign-in wants its password"
-         and not done.get("answer") and done.get("steps") == 1, done)
-    t.ok("…and what's needed of the person is kept, not said as an answer",
-         "answer" not in done, done)
-
 
 def case_bounds(t):
     """what is not the bench's is not touched"""
@@ -574,7 +475,7 @@ def case_bounds(t):
 
 def main():
     t = T()
-    for case in [case_hands, case_carrier, case_human, case_shadow, case_tables, case_talk, case_bounds]:
+    for case in [case_hands, case_shadow, case_tables, case_talk, case_bounds]:
         print(f"— {case.__doc__}")
         try:
             case(t)
