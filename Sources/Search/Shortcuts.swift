@@ -253,6 +253,7 @@ struct Command: Identifiable {
         Command("view.summarize", "Summarize Page", .view, nil) { $0.summarizePage() },
         Command("view.ask", "Ask About This Page…", .view, nil) { $0.askAboutPage() },
         Command("view.bot", "Bot on This Page…", .view, KeyCombo("b", option: true)) { $0.openBot() },
+        Command("view.actOnSelection", "Act on Selection", .view, KeyCombo("a", option: true)) { $0.actOnSelection() },
         // No key until you give one: Arc's ⇧⌘2 is a shifted digit, which
         // the menus read as a different character on many keyboards.
         Command("view.capture", "Capture…", .view, nil) { $0.toggleSnap() },

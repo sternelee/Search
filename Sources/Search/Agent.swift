@@ -1165,7 +1165,28 @@ enum Agent {
             return out;
           }
           try {
-            if (req.op === 'snapshot') return snapshot(req.full === true);
+            if (req.op === 'selection') {
+              var picked = '';
+              try { picked = (window.getSelection() || '').toString() || '' } catch (e) {}
+              // A field's own selection is what a person is writing in, not
+              // the page's words — read it too, so an ask over a draft works.
+              var focused = document.activeElement;
+              if (!picked && focused && /^(INPUT|TEXTAREA)$/.test(focused.tagName)) {
+                var a = focused;
+                try {
+                  var from = a.selectionStart, to = a.selectionEnd;
+                  if (from !== null && to !== null && to > from) picked = (a.value || '').slice(from, to);
+                } catch (e2) {}
+              }
+              return { text: picked.slice(0, 8000) };
+            }
+            if (req.op === 'snapshot') {
+              var shot = snapshot(req.full === true);
+              var marked = '';
+              try { marked = (window.getSelection() || '').toString() || '' } catch (e) {}
+              if (marked) shot.selection = marked.slice(0, 8000);
+              return shot;
+            }
             if (req.op === 'act') { var done = act(req.verb, req.target, req.text || ''); done.ok = 1; return done }
             if (req.op === 'read') { var got = read(req.target); got.ok = 1; return got }
             if (req.op === 'console') {

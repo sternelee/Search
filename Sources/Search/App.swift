@@ -214,6 +214,9 @@ struct SearchApp: App {
                 Button("Bot on This Page…") { browser.openBot() }
                     .shortcut("view.bot")
                     .disabled(browser.active?.isBlank ?? true)
+                Button("Act on Selection") { browser.actOnSelection() }
+                    .shortcut("view.actOnSelection")
+                    .disabled(browser.active?.isWeb != true)
                 // Websites in the side panel, only once they are on
                 // (Settings › General).
                 if browser.prefs.sitesInPanel {

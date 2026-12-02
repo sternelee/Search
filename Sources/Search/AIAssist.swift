@@ -46,6 +46,10 @@ final class Assistant: ObservableObject, Identifiable {
     @Published private(set) var addressed = false
 
     private var read: AIPage.Read?
+    /// A question asked before the page finished being read (the address
+    /// field's Ask row): sent the moment the read lands, so the panel opens
+    /// already answering it.
+    private var pending: AIPage.Ask?
     private let fence = AIPage.newFence()
     private var messages: [AIMessage] = []
     private var waiting: AIPage.Ask?
@@ -74,6 +78,7 @@ final class Assistant: ObservableObject, Identifiable {
                 return
             }
             if summary { self.ask(.summary) }
+            else if let pending = self.pending { self.pending = nil; self.ask(pending) }
         }
     }
 
@@ -87,9 +92,17 @@ final class Assistant: ObservableObject, Identifiable {
 
     func submit() {
         let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty, !busy, notice == nil, read != nil else { return }
+        guard !question.isEmpty, !busy, notice == nil else { return }
         draft = ""
-        ask(.question(String(question.prefix(2000))))
+        let asked = AIPage.Ask.question(String(question.prefix(2000)))
+        guard read != nil else { pending = asked; return }
+        ask(asked)
+    }
+
+    /// Queue a question to send as soon as the page is read, before the
+    /// panel is ready for typed input (the address field's Ask row).
+    func queue(_ question: String) {
+        pending = .question(String(question.prefix(2000)))
     }
 
     private func ask(_ ask: AIPage.Ask) {
@@ -271,7 +284,14 @@ extension Browser {
     func summarizePage() { startAssistant(summary: true) }
     func askAboutPage() { startAssistant(summary: false) }
 
-    private func startAssistant(summary: Bool) {
+    /// Ask about this page with a question already in hand (the address
+    /// field's Ask row): the panel opens and answers it without waiting to
+    /// be typed into.
+    func askAboutPage(_ question: String) {
+        startAssistant(summary: false, asking: question)
+    }
+
+    private func startAssistant(summary: Bool, asking: String? = nil) {
         guard AI.shipped || Store.testing, let tab = active, tab.isWeb else { return }
         guard prefs.ai, let provider = prefs.aiProvider else {
             settingsPage = .ai
@@ -311,9 +331,17 @@ extension Browser {
         }
         // Asked again on the page the panel is already about: the same
         // conversation goes on.
-        if !summary, let open = assisting, open.tab == tab.id, open.provider == provider { return }
+        if !summary, let open = assisting, open.tab == tab.id, open.provider == provider {
+            // A question from the field on a panel already open: ask it now.
+            if let asking { open.draft = asking; open.submit() }
+            return
+        }
         assisting?.stop()
-        assisting = Assistant(tab: tab, provider: provider, model: model, summary: summary)
+        let next = Assistant(tab: tab, provider: provider, model: model, summary: summary)
+        // The panel is still reading the page (busy), so submit() would
+        // refuse. Queue the question: it is sent as the read lands.
+        if let asking { next.draft = asking; next.queue(asking) }
+        assisting = next
     }
 
     func closeAssistant() {

@@ -1161,9 +1161,63 @@ def case_kill(t):
     t.ok("…and nothing of it is told after", bt("state").get("status") == "", bt("state"))
 
 
+def case_selection(t):
+    """what the person had selected goes to the model with the first page"""
+    setup(); launch()
+    cmd({"do": "ai", "action": "mock", "url": f"http://127.0.0.1:{srv.server_port}/"})
+    opened = cmd({"do": "open", "url": f"{BASE}/form"})
+    form_ready(opened["id"])
+    bt("use", provider="ollama")
+    bt("open", id=opened["id"])
+
+    # Select a distinctive phrase in the page, the way a person would before
+    # asking over it. The heading says "Try it" on this form.
+    cmd({"do": "eval", "id": opened["id"],
+         "js": "var el=document.querySelector('h1');var n=document.createRange();"
+               "n.selectNodeContents(el);var s=window.getSelection();"
+               "s.removeAllRanges();s.addRange(n);window.getSelection().toString()"})
+
+    script.clear(); seen.clear()
+    script.extend([
+        '{"say":"Looking at what you selected"}',
+        '{"answer":"done"}',
+    ])
+    bt("ask", text="What did I select?")
+    until(t, lambda s: any(e["kind"] == "answer" for e in s.get("events", [])))
+
+    first = words(seen, "SELECTION")
+    t.ok("the selection is sent with the page", bool(first), [m.get("content", "")[:120] for m in seen[-1]["messages"]] if seen else "no messages")
+    needle = words(seen, "Try it")
+    t.ok("…and the selected words themselves", bool(needle), [m.get("content", "")[:120] for m in seen[-1]["messages"]] if seen else "no messages")
+
+
+def case_act_on_selection(t):
+    """⌥⌘A: what was selected opens the bot with a question already asked"""
+    setup(); launch()
+    cmd({"do": "ai", "action": "mock", "url": f"http://127.0.0.1:{srv.server_port}/"})
+    opened = cmd({"do": "open", "url": f"{BASE}/form"})
+    form_ready(opened["id"])
+    bt("use", provider="ollama")
+    bt("open", id=opened["id"])
+    cmd({"do": "eval", "id": opened["id"],
+         "js": "var el=document.querySelector('h1');var n=document.createRange();"
+               "n.selectNodeContents(el);var s=window.getSelection();"
+               "s.removeAllRanges();s.addRange(n);window.getSelection().toString()"})
+
+    script.clear(); seen.clear()
+    script.extend(['{"say":"Looking"}', '{"answer":"done"}'])
+    asked = bt("select")
+    t.ok("the selection opens the bot", asked.get("open") is True, asked)
+    until(t, lambda s: any(e["kind"] == "answer" for e in s.get("events", [])))
+
+    question = words(seen, "What would you do with this?")
+    t.ok("the selection is put to it as a question", bool(question), [m.get("content", "")[:120] for m in seen[-1]["messages"]] if seen else "no messages")
+    t.ok("…with the selected words", "Try it" in question, question[:200])
+
+
 def main():
     t = T()
-    for case in [case_hands, case_refuse, case_auto, case_always, case_close, case_goto, case_card, case_coming, case_again, case_run, case_human, case_where, case_kept, case_wrapped, case_notice, case_every, case_switched, case_page_kept, case_thought, case_stop, case_kill]:
+    for case in [case_hands, case_refuse, case_auto, case_always, case_close, case_goto, case_card, case_coming, case_again, case_run, case_human, case_where, case_kept, case_wrapped, case_notice, case_every, case_switched, case_page_kept, case_thought, case_selection, case_act_on_selection, case_stop, case_kill]:
         print(f"— {case.__doc__}")
         try:
             case(t)

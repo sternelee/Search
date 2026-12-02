@@ -624,6 +624,9 @@ final class Bot: ObservableObject, Identifiable {
         Reads are free. Every other act is shown to the person and waits for their Allow\
         (they can turn Auto on; you'll be told when they refuse). After each act you'll\
         be shown the page again, and what came of it.
+        When you are asked to write into a field — a reply, a rewrite, a draft — fill the\
+        field with your words and STOP. Never press Enter or click Send: the person sends\
+        it themselves. Your answer to such a task is the draft you left in the field.
 
         A target is a number from the list (@12), or text=Words on the thing\
         (quoted for exactness: text='Sign in'), or loc=role:button[name='Sign in'],\
@@ -898,6 +901,12 @@ final class Loop {
             // page itself, and what a model needs to know an address by.
             seen += "NOW \(Self.clock.string(from: Date()))\n"
             seen += "PAGE \(work.address?.absoluteString ?? "")\nTITLE \(work.title)\n\n"
+            // What the person had selected when they summoned the bot: the
+            // thing they were reading or writing, said before the whole page
+            // so it is never lost in the tree (see Agent's selection op).
+            if let marked = said["selection"] as? String, !marked.isEmpty {
+                seen += "SELECTION\n\(marked)\n\n"
+            }
             var tree = said["tree"] as? String ?? ""
             if tree.count > Bot.pageful {
                 tree = String(tree.prefix(Bot.pageful)) + "\n… the page holds more; ask for the whole of it"
@@ -1784,6 +1793,36 @@ extension Browser {
         bot.steps = prefs.botSteps
         if let talk { bot.takeUp(talk) }
         botting = bot
+    }
+
+    /// Act on what the person selected (⌥⌘A): the bot opens over this page
+    /// with the selection as its first question. The model writes into the
+    /// page's own field and stops there — nothing is sent until the person
+    /// presses Send (see Bot.system's draft rule).
+    func actOnSelection() {
+        guard let tab = active, tab.isWeb else {
+            announce("Select words on a page first")
+            return
+        }
+        Agent.ask(tab, ["op": "selection"]) { [weak self] said in
+            guard let self else { return }
+            if let error = said["error"] as? String {
+                self.announce("Couldn't read the selection: \(error)")
+                return
+            }
+            let picked = (said["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !picked.isEmpty else {
+                self.announce("Select words on a page first")
+                return
+            }
+            // A fresh talk over this page, then the selection put to it as
+            // the question — the same path a typed question takes, with the
+            // Allow and notice rules unchanged.
+            self.openBot()
+            guard let bot = self.botting, bot.tab == tab.id else { return }
+            bot.draft = "What would you do with this? Write the result into the page's field if there is one, and stop there.\n\n\(picked)"
+            bot.submit()
+        }
     }
 
     func closeBot(hold: Bool = true) {

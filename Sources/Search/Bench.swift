@@ -2016,6 +2016,8 @@ final class Bench {
                 case .known: "known"
                 case .elsewhere: "elsewhere"
                 case .command: "command"
+                case .aiAsk: "aiAsk"
+                case .aiTask: "aiTask"
                 }
             }
             func state(_ extra: [String: Any] = [:]) -> [String: Any] {
@@ -2958,6 +2960,14 @@ final class Bench {
                 bot.draft = text
                 bot.submit()
                 answer(["open": true, "working": bot.working])
+            case "select":
+                // ⌥⌘A, stood in for: the selection read and put to the bot.
+                browser.actOnSelection()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    answer(["open": browser.botting != nil, "draft": browser.botting?.draft ?? "",
+                            "working": browser.botting?.working ?? false])
+                }
+                return
             case "agree":
                 browser.botting?.agree()
                 answer(["open": browser.botting != nil])

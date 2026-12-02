@@ -242,6 +242,8 @@ struct Omnibox: View {
                         }
                     case .command:
                         symbol("command")
+                    case .aiAsk, .aiTask:
+                        symbol("sparkles")
                     case .searched:
                         // Words you searched this site for before: yours, not
                         // the site's, so a mark of their own.

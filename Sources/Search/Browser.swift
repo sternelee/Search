@@ -8195,6 +8195,24 @@ final class Browser: NSObject, ObservableObject {
                 )
             }
         }
+        // AI from the field, as Search / Ask / Task in Yab: words that are
+        // not an address can go to the AI over this page instead of an
+        // engine. Off when neither AI feature is on, and after the search
+        // row so Return still searches by default (the AI rows are picked).
+        if !typed.trimmingCharacters(in: .whitespaces).isEmpty,
+           Address.url(from: typed) == nil,
+           active?.isWeb == true,
+           prefs.ai || prefs.bot {
+            let words = typed.trimmingCharacters(in: .whitespaces)
+            // The Ask panel is only offered where its menu item is — the
+            // add-on is held back from release (AI.shipped), tests excepted.
+            if prefs.ai && (AI.shipped || Store.testing) {
+                list.append(Suggestion(key: words, title: "Ask AI about this page", url: URL(string: "about:blank")!, kind: .aiAsk(words)))
+            }
+            if prefs.bot {
+                list.append(Suggestion(key: words, title: "Task the bot on this page", url: URL(string: "about:blank")!, kind: .aiTask(words)))
+            }
+        }
         // First, not last: typing "settings" to reach Settings is the whole
         // point, and it would otherwise sit under a search for the word.
         let command = prefs.commandBar ? AddressCommand.matching(typed, in: self) : nil
@@ -8210,7 +8228,10 @@ final class Browser: NSObject, ObservableObject {
         // would promise a place Return doesn't go to.
         // Towards where you have been first, as before bookmarks were here,
         // then towards a bookmark.
-        let places = list.filter { $0.kind != .open && $0.kind != .elsewhere && !$0.kind.isCommand }
+        let places = list.filter { place in
+            place.kind != .open && place.kind != .elsewhere && !place.kind.isCommand
+                && !place.kind.isAI
+        }
         let ending = command != nil ? nil
             : history.completion(for: typed, among: places.filter { $0.kind != .bookmark } + places.filter { $0.kind == .bookmark })
         // Worked out from the addresses, before a search page's row is read
@@ -8499,6 +8520,26 @@ final class Browser: NSObject, ObservableObject {
         let chosen = (picked.flatMap { offers.indices.contains($0) ? offers[$0] : nil }) ?? offers.first
         if case .command(let command) = chosen?.kind {
             command.run(on: self)
+            editing = false
+            typed = ""
+            picked = nil
+            return
+        }
+        // The field's AI rows: ask about the page, or hand it a task. Words
+        // go nowhere on their own — the panel opens with them as the draft.
+        if let chosen, case .aiAsk(let words) = chosen.kind {
+            askAboutPage(words)
+            editing = false
+            typed = ""
+            picked = nil
+            return
+        }
+        if let chosen, case .aiTask(let words) = chosen.kind {
+            openBot()
+            if let botting, botting.tab == active?.id {
+                botting.draft = words
+                botting.submit()
+            }
             editing = false
             typed = ""
             picked = nil

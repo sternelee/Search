@@ -38,14 +38,22 @@ struct Suggestion: Identifiable, Equatable {
         case elsewhere
         /// Not a place either: something the app itself does.
         case command(AddressCommand)
+        /// Ask the AI about this page, from the address field (Yab-style
+        /// Search / Ask / Task split). Carries the words to ask.
+        case aiAsk(String)
+        /// Hand a task in words to the bot over this page.
+        case aiTask(String)
 
         var isCommand: Bool { if case .command = self { return true }; return false }
+        var isAI: Bool { if case .aiAsk = self { return true }; if case .aiTask = self { return true }; return false }
     }
 
     /// A command's row can read the same as the search for the same word
     /// ("Settings" typed with its capital), and two rows can't share a name.
     var id: String {
         if kind.isCommand { return "command " + key }
+        if case .aiAsk = kind { return "aiAsk " + key }
+        if case .aiTask = kind { return "aiTask " + key }
         if case .suggested = kind { return "suggested " + key }
         // By the page: the same words searched on two sites are two rows.
         if case .searched = kind { return "searched " + History.identity(for: url) }
