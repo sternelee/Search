@@ -66,7 +66,7 @@ struct SettingsPanel: View {
     @State private var worth: [String]?
 
     enum Page: String, CaseIterable, Identifiable {
-        case general, appearance, themes, tabs, browsing, spaces, passwords, privacy, ai, extensions, keyboard, about
+        case general, appearance, themes, tabs, browsing, spaces, passwords, privacy, ai, extensions, browserUse, keyboard, about
         /// What the last update added or changed (WhatsNew.swift), at the
         /// top of the rail. Last here so the find field's order holds.
         case whatsNew
@@ -83,6 +83,7 @@ struct SettingsPanel: View {
             case .privacy: return "Privacy"
             case .ai: return "AI"
             case .extensions: return "Extensions"
+            case .browserUse: return "Browser Use"
             case .keyboard: return "Keyboard & Mouse"
             case .about: return "About"
             case .whatsNew: return "What's New"
@@ -100,6 +101,7 @@ struct SettingsPanel: View {
             case .privacy: return "hand.raised"
             case .ai: return "sparkles"
             case .extensions: return "puzzlepiece.extension"
+            case .browserUse: return "terminal"
             case .keyboard: return "keyboard"
             case .about: return "info.circle"
             case .whatsNew: return "sparkle"
@@ -112,6 +114,7 @@ struct SettingsPanel: View {
             switch name.lowercased() {
             case "downloads": return .general
             case "shortcuts", "mouse": return .keyboard
+            case "browseruse", "browser-use": return .browserUse
             case "whatsnew", "new": return .whatsNew
             default: return Page(rawValue: name.lowercased())
             }
@@ -119,7 +122,7 @@ struct SettingsPanel: View {
         /// The rail's three blocks: the browser, your data and tools, About.
         static var blocks: [[Page]] {
             [[.whatsNew, .general, .appearance, .themes, .tabs, .browsing, .spaces],
-             [.passwords, .privacy] + (AI.shipped ? [.ai] : []) + [.extensions, .keyboard],
+             [.passwords, .privacy] + (AI.shipped ? [.ai] : []) + [.extensions, .browserUse, .keyboard],
              [.about]]
         }
     }
@@ -480,6 +483,8 @@ struct SettingsPanel: View {
             ExtensionsPage(browser: browser)
         case .ai:
             if AI.shipped { AISettings(browser: browser, prefs: prefs) }
+        case .browserUse:
+            BrowserUseSettings(browser: browser, prefs: prefs)
         case .whatsNew:
             whatsNew
         default:

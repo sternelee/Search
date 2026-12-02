@@ -70,7 +70,7 @@ try:
 
     # Google Docs, as on Safari 26.3.1 (Docs' own sample document, from its
     # API's quickstart).
-    sv.cmd({"do": "agent", "id": tab, "ua": SAFARI_26_3})
+    sv.cmd({"do": "useragent", "id": tab, "ua": SAFARI_26_3})
     t.ok("as Safari 26.3.1", "Version/26.3.1" in ev("navigator.userAgent"), ev("navigator.userAgent"))
     sv.cmd({"do": "go", "id": tab, "url": DOC}); sv.cmd({"do": "wait", "id": tab, "seconds": 25}); time.sleep(8)
     docs(tab, "Docs as Safari 26.3.1")

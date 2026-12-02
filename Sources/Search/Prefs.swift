@@ -317,6 +317,13 @@ final class Preferences: ObservableObject {
     /// The setting said on at launch with no mark from the switch behind it,
     /// and was put back to off.
     private(set) var benchRefused = false
+    /// The agents' pages out of sight (Settings › Browser Use): their tabs
+    /// work on as ever — the socket, the bridge, the verbs — but nothing of
+    /// them is drawn in the row, and the keys count only what the person
+    /// can see. Off unless asked for.
+    @Published var benchQuiet: Bool {
+        didSet { store.set(benchQuiet, forKey: "bench.quiet") }
+    }
     /// Coding agents may ask to use the window (AgentControl). Off unless
     /// turned on in Settings, which leaves the mark it needs at launch, as
     /// the bench's switch does.
@@ -1777,6 +1784,7 @@ final class Preferences: ObservableObject {
             benchRefused = true
             store.set(false, forKey: "bench")
         }
+        benchQuiet = store.bool(forKey: "bench.quiet")
         let agentsAsked = store.bool(forKey: "agents")
         let agentsAllowed = agentsAsked && (Store.testing || Preferences.agentsMark.given)
         agents = agentsAllowed

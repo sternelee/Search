@@ -360,6 +360,7 @@ final class Bench {
             given(reply)
         }
         let patience = (request["do"] as? String) == "wait" ? (request["seconds"] as? Double ?? 30) + 5 :
+            (request["do"] as? String) == "agent" && (request["action"] as? String) == "run" ? (request["seconds"] as? Double ?? 300) :
             (request["do"] as? String) == "import-file" ? (request["timeout"] as? Double ?? 120) : 25
         DispatchQueue.main.asyncAfter(deadline: .now() + patience) { answer(["error": "no answer within \(Int(patience)) s"]) }
         // --window N: the Nth window's browser, oldest first; the first
@@ -900,11 +901,12 @@ final class Bench {
                                                                  "used": $0.used.timeIntervalSince1970] }
             answer(out)
 
-        case "agent":
+        case "useragent":
             // A tab's whole user agent, as another browser's would read, until
             // it is set back with none. Only on a SEARCH_PROBE run: a page
-            // answers to it.
-            guard Store.testing else { answer(["error": "agent only works on a --test run"]); return }
+            // answers to it. (`agent` is the AI agent's verbs now — see
+            // Agent.swift — so this one is named for what it sets.)
+            guard Store.testing else { answer(["error": "useragent only works on a --test run"]); return }
             guard let tab = find(request, in: browser) else { answer(missing(request)); return }
             tab.web.customUserAgent = request["ua"] as? String
             answer(["ua": tab.web.customUserAgent ?? ""])
@@ -1575,6 +1577,12 @@ final class Bench {
                 // What the keyboard goes to in the key window, or the browser's: a find field,
                 // a page, or a button it shouldn't be.
                 "responder": (NSApp.keyWindow ?? Links.window)?.firstResponder.map { "\(type(of: $0))" } ?? "",
+                // The tabs as the person sees them: drawn in the row, and
+                // counted by the number keys — the agents' pages out of
+                // sight are in neither (see displayedTabs).
+                "rowTabs": browser.displayedTabs.map { Bench.short($0) },
+                "keyTabs": browser.shownTabs.map { Bench.short($0) },
+                "quiet": browser.prefs.benchQuiet,
             ]
             // What decides whether the page in front counts as seen and as
             // focused (idea 949): its window, whether that window is visible,
@@ -3803,6 +3811,11 @@ final class Bench {
             // reached a screen during test runs; what needs a page to be
             // seen is checked on a release candidate instead.
             answer(["error": "visible is switched off: it made a window, and no bench verb makes one for now — check this on a release candidate"])
+
+        case "agent":
+            // The hands of an AI agent (see Agent.swift): pages, snapshot,
+            // act, read, wait, run — a task in words carried out by a model.
+            Agent.handle(request, browser: browser, pick: { self.find(request, in: browser) }, answer: answer)
 
         case "ai":
             // The AI add-on's requests against a stand-in on this Mac: "mock"
@@ -6672,6 +6685,9 @@ final class Bench {
             if let text = request["lead"] as? String, let kind = InternalPage.Kind(rawValue: text) { browser.lead(to: InternalPage(kind)) }
             if let text = request["go"] as? String, let url = URL(string: text) { browser.active?.go(to: url) }
             if let on = request["hidden"] as? Bool { browser.reviewing = on }
+            // The agents' pages out of sight (Settings › Browser Use), as
+            // that page's switch turns it.
+            if let on = request["quiet"] as? Bool { browser.prefs.benchQuiet = on }
             // Hide Elements, on or off, as ⇧⌘H turns it (Browser.toggleHiding).
             if let on = request["hiding"] as? Bool, on != browser.veiling { browser.toggleHiding() }
             // Hidden on This Site's rows, as the pointer and the buttons use
@@ -6940,9 +6956,9 @@ final class Bench {
 
         default:
             answer(["error": "unknown command “\(verb)”", "commands": [
-                "tabs", "open", "cookies", "go", "openmark", "tiles", "close", "wait", "sleep", "select", "text", "nowplaying", "agent", "kept", "eval", "picturemenu", "click", "type", "submit", "shot", "snap", "probe", "key", "textcheck", "resize", "hit", "pointer", "film", "float", "window", "pages", "picture", "pdf", "place", "group", "tospace", "field", "bookmark", "marks", "menu", "keyeq", "fill", "pin", "middle", "windows", "alive", "quit", "towindow", "news", "pull", "magnify", "wheel", "notches", "space", "split", "strip", "column", "fold", "consent", "devtools", "update", "site", "little", "ui", "import", "import-preview", "import-file", "import-file-start", "import-file-status", "import-file-cancel", "remove-folder", "passwords", "accounts", "find", "answer", "visible", "seam", "ai", "notifications", "popups", "suggest", "translate", "profile", "settings",
+                "tabs", "open", "cookies", "go", "openmark", "tiles", "close", "wait", "sleep", "select", "text", "nowplaying", "useragent", "kept", "eval", "picturemenu", "click", "type", "submit", "shot", "snap", "probe", "key", "textcheck", "resize", "hit", "pointer", "film", "float", "window", "pages", "picture", "pdf", "place", "group", "tospace", "field", "bookmark", "marks", "menu", "keyeq", "fill", "pin", "middle", "windows", "alive", "quit", "towindow", "news", "pull", "magnify", "wheel", "notches", "space", "split", "strip", "column", "fold", "consent", "devtools", "update", "site", "little", "ui", "import", "import-preview", "import-file", "import-file-start", "import-file-status", "import-file-cancel", "remove-folder", "passwords", "accounts", "find", "answer", "visible", "seam", "ai", "agent", "notifications", "popups", "suggest", "translate", "profile", "settings",
 
-                "tabs", "open", "cookies", "go", "openmark", "tiles", "close", "wait", "sleep", "select", "text", "nowplaying", "player", "agent", "eval", "click", "type", "submit", "shot", "snap", "probe", "key", "textcheck", "resize", "hit", "pointer", "film", "float", "window", "pages", "picture", "pdf", "place", "group", "tospace", "field", "bookmark", "marks", "menu", "keyeq", "fill", "pin", "middle", "windows", "alive", "quit", "towindow", "news", "pull", "magnify", "wheel", "notches", "space", "split", "strip", "column", "fold", "consent", "devtools", "update", "site", "little", "ui", "import", "import-preview", "import-file", "import-file-start", "import-file-status", "import-file-cancel", "remove-folder", "passwords", "accounts", "find", "answer", "visible", "seam", "ai", "notifications", "popups", "suggest", "translate", "profile", "settings",
+                "tabs", "open", "cookies", "go", "openmark", "tiles", "close", "wait", "sleep", "select", "text", "nowplaying", "player", "useragent", "eval", "click", "type", "submit", "shot", "snap", "probe", "key", "textcheck", "resize", "hit", "pointer", "film", "float", "window", "pages", "picture", "pdf", "place", "group", "tospace", "field", "bookmark", "marks", "menu", "keyeq", "fill", "pin", "middle", "windows", "alive", "quit", "towindow", "news", "pull", "magnify", "wheel", "notches", "space", "split", "strip", "column", "fold", "consent", "devtools", "update", "site", "little", "ui", "import", "import-preview", "import-file", "import-file-start", "import-file-status", "import-file-cancel", "remove-folder", "passwords", "accounts", "find", "answer", "visible", "seam", "ai", "agent", "notifications", "popups", "suggest", "translate", "profile", "settings",
             ]])
         }
     }
@@ -7895,8 +7911,9 @@ final class Bench {
 
     /// A page nobody is looking at has to be somewhere to be laid out at all.
     /// The stage takes it back the moment you pick its tab, and it comes
-    /// here again when the bench next needs it.
-    private func house(_ tab: Tab) {
+    /// here again when the bench next needs it. Not private: the agent's
+    /// verbs (see Agent.swift) lay a page out the same way.
+    func house(_ tab: Tab) {
         PageRoom.shared.house(tab)
     }
 

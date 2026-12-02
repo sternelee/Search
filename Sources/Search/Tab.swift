@@ -1567,6 +1567,13 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
             add(PasskeyRelay.page, .atDocumentStart, mainFrameOnly: false, in: .page)
         }
         add(PasskeyRelay.bridge, .atDocumentStart, mainFrameOnly: false, in: Web.world)
+        // The agent's ears, in the page's own world from its first breath:
+        // the page's own story — console, errors, network — kept in the page
+        // itself, sent nowhere, until an agent asks the page for it (see
+        // Agent.watch). Here rather than in build: this list is the one that
+        // stands after the wipe above, and arm runs again whenever the
+        // veils change.
+        add(Agent.watch, .atDocumentStart, mainFrameOnly: true, in: .page)
         // Every frame but the top, only while Translate Page is switched on:
         // a frame of another site says it's there, to be translated too.
         if PageTranslator.enabled {
