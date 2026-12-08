@@ -784,7 +784,13 @@ enum TerminalShell {
 
           _search_preexec() {
             _search_remember_history "$1"
-            printf '\e]133;C\a'
+            # The command itself, said with its mark: the dock's mirror of
+            # the line is the only other source for it, and a shell with
+            # the dock off (the Input Bar set to In the Grid) reports no
+            # line at all. Escaped as the dock escapes its own, so a `;`
+            # or a newline in the command cannot end the field.
+            _search_escape_report "$1"
+            printf '\e]133;C;%s\a' "$REPLY"
             _search_command_running=1
           }
 

@@ -1695,6 +1695,10 @@ struct SettingsPanel: View {
                     Switch(on: $prefs.terminalBlinks)
                 }
                 Rule()
+                Line("Bright bold text", "A bold word in one of the palette's eight colours wears the bright one, as iTerm2 does") {
+                    Switch(on: $prefs.terminalBrightBold)
+                }
+                Rule()
                 Line("Find Bar", "Where ⌘F's panel hangs, over the frame's top corner or its bottom") {
                     Segmented(
                         options: TerminalFindPlace.allCases.map { ($0, $0.title) },

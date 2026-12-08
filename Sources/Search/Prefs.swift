@@ -1992,6 +1992,11 @@ final class Preferences: ObservableObject {
     @Published var terminalBlinks: Bool {
         didSet { store.set(terminalBlinks, forKey: "terminal.blinks"); terminalLookChanged() }
     }
+    /// Whether a bold word in one of the palette's first eight colours
+    /// wears the bright eight instead. See TerminalLook.brightBold.
+    @Published var terminalBrightBold: Bool {
+        didSet { store.set(terminalBrightBold, forKey: "terminal.brightBold"); terminalLookChanged() }
+    }
     /// Where the ⌘F panel sits in a terminal. See TerminalLook.findPlace.
     @Published var terminalFindPlace: TerminalFindPlace {
         didSet { store.set(terminalFindPlace.rawValue, forKey: "terminal.findPlace"); terminalLookChanged() }
@@ -2056,6 +2061,7 @@ final class Preferences: ObservableObject {
         TerminalLook.takesMouse = terminalMouse
         TerminalLook.takesClipboard = terminalClipboard
         TerminalLook.opensLinks = terminalLinks
+        TerminalLook.brightBold = terminalBrightBold
         TerminalLook.syncsOutput = terminalSync
         TerminalLook.confirmClose = terminalConfirmClose
         TerminalLook.announce()
@@ -2316,6 +2322,7 @@ final class Preferences: ObservableObject {
         terminalTheme = store.string(forKey: "terminal.theme").flatMap(TerminalTheme.init) ?? .system
         terminalCursor = store.string(forKey: "terminal.cursor").flatMap(TerminalCursor.init) ?? .block
         terminalBlinks = store.object(forKey: "terminal.blinks") as? Bool ?? true
+        terminalBrightBold = store.object(forKey: "terminal.brightBold") as? Bool ?? true
         terminalFindPlace = store.string(forKey: "terminal.findPlace")
             .flatMap(TerminalFindPlace.init) ?? .top
         terminalInputBar = store.string(forKey: "terminal.inputBar")

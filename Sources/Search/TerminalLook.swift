@@ -104,6 +104,13 @@ enum TerminalLook {
     static var cursor: TerminalCursor = .block
     /// Whether the cursor blinks while the keyboard is in the terminal.
     static var blinks = true
+    /// Whether a bold word in one of the palette's first eight colours wears
+    /// the bright eight instead — the "brighten bold text" of iTerm2 and
+    /// Ghostty. A program that says `1;31` means a red made stronger; on a
+    /// theme whose plain red is dim that is a paragraph nobody can read, and
+    /// in a TUI's own colours (nvim's, Claude Code's) it is the difference
+    /// between a heading and body text.
+    static var brightBold = true
     /// Where the ⌘F panel sits: over the frame's top corner, or over its
     /// bottom one. Only the panel's place — the smear, the bars and the
     /// bleed are the same either way, because they run along the panel's own

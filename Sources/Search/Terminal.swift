@@ -228,6 +228,16 @@ final class Terminal: ObservableObject, Identifiable {
     private(set) var startedIn: URL?
     /// The exit of the program, when it has ended. Zero is the good one.
     @Published private(set) var exit: Int32?
+    /// The program the shell is running, by the first word of the line it
+    /// was given (OSC 133;C, after the dock's mirror of the line — see
+    /// TerminalDock): nvim, claude, codex. What a tab is called while a
+    /// program is in front, beside the directory (TerminalSplits). Nil at
+    /// a prompt, and for a shell whose line the dock never mirrored (fish
+    /// and sh, which the integration leaves alone).
+    @Published private(set) var running: String?
+    /// The line the shell's editor last said it had (OSC 7784), kept for
+    /// the `C` that says it is running.
+    private var typed: String?
 
     /// Something changed, on the main thread, once a reading is done: what
     /// it was, and the modes a frame and the keyboard need to know about.
@@ -458,7 +468,25 @@ final class Terminal: ObservableObject, Identifiable {
             cwd = folder
             onCwd?(folder)
         case .note, .bell: onNotice?(notice)
-        case .dock(let report): onDock?(report)
+        case .dock(let report):
+            if case .line(let text, _, _) = report {
+                // The editor says the line is empty once it has been
+                // accepted (TerminalShell, _search_report_done), so what
+                // it had is kept for the `C` that says it is running: the
+                // mirror itself cannot be asked then.
+                if !text.isEmpty { typed = text }
+            } else {
+                // A line the mirror gave up on is a line nobody can name.
+                typed = nil
+            }
+            onDock?(report)
+        case .command(let on, let line):
+            // The line the shell said with the mark is the one source that
+            // works with the dock off (the Input Bar set to In the Grid);
+            // the dock's mirror is the fallback for a shell started before
+            // it learned to say the line.
+            let next = on ? (line.flatMap(Self.program(of:)) ?? typed.flatMap(Self.program(of:))) : nil
+            if next != running { running = next }
         }
     }
 
@@ -664,6 +692,40 @@ final class Terminal: ObservableObject, Identifiable {
         if !title.isEmpty { return title }
         if let command, let last = command.argv.last { return last }
         return "Terminal"
+    }
+
+    /// The program a line of the shell's runs: the first word that is a
+    /// command — past the assignments and the wrappers that pass one on
+    /// (`FOO=1 sudo nvim` is nvim) — said by its own name, whatever path it
+    /// was reached by. A wrapper followed by an option stays (`sudo -u me
+    /// nvim` is sudo): whose argument is the command is more than the first
+    /// word can say. Nil for a line with no such word.
+    static func program(of line: String) -> String? {
+        var words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        while words.count > 1, let first = words.first,
+              isAssignment(first) || (wrappers.contains(name(of: first)) && !words[1].hasPrefix("-")) {
+            words.removeFirst()
+        }
+        // An assignment left alone (`FOO=bar`, a line that sets and runs
+        // nothing) names nothing.
+        guard let first = words.first, !isAssignment(first) else { return nil }
+        return name(of: first)
+    }
+
+    /// The words that run what follows them: stripped when a plain command
+    /// comes next, kept when an option does.
+    private static let wrappers: Set<String> = ["sudo", "doas", "env", "command", "nohup", "time", "exec", "builtin"]
+
+    /// `NAME=value`, the assignment a line can start with.
+    private static func isAssignment(_ word: String) -> Bool {
+        guard let equals = word.firstIndex(of: "="), equals != word.startIndex else { return false }
+        return word[..<equals].allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    /// A word as a program is named: the last stretch of its path.
+    private static func name(of word: String) -> String {
+        let last = (word as NSString).lastPathComponent
+        return last.isEmpty ? word : last
     }
 }
 

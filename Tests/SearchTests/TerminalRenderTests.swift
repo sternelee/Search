@@ -683,4 +683,25 @@ final class TerminalRenderTests: XCTestCase {
         hidden = specks(try pixels(of: paint))
         XCTAssertGreaterThan(hidden, 300, "the same word, blinked back on, is; painted \(hidden) pixels")
     }
+
+    /// A bold word in one of the palette's first eight colours wears the
+    /// bright eight — iTerm2's "brighten bold text" — when the setting asks
+    /// (see TerminalLook.brightBold). A colour of its own is not the
+    /// palette's, one already bright stays as it is, and off, bold keeps the
+    /// plain colour.
+    func testABoldWordInTheBaseEightWearsTheBrightOne() {
+        let theme = TerminalDraw.Theme.current(.light)
+        let was = TerminalLook.brightBold
+        defer { TerminalLook.brightBold = was }
+
+        TerminalLook.brightBold = true
+        XCTAssertEqual(theme.fore(.ansi(1), bold: true), theme.fore(.ansi(9)), "bold red is the bright red")
+        XCTAssertEqual(theme.fore(.ansi(1), bold: false), theme.fore(.ansi(1)), "not bold: the plain red")
+        XCTAssertEqual(theme.fore(.ansi(12), bold: true), theme.fore(.ansi(12)), "already bright: as it is")
+        XCTAssertEqual(theme.fore(.rgb(10, 20, 30), bold: true), theme.fore(.rgb(10, 20, 30)),
+                       "a colour of its own is not the palette's")
+
+        TerminalLook.brightBold = false
+        XCTAssertEqual(theme.fore(.ansi(1), bold: true), theme.fore(.ansi(1)), "off: bold keeps the plain colour")
+    }
 }

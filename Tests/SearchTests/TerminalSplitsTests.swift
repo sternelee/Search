@@ -405,6 +405,108 @@ final class TerminalSplitsWindowTests: XCTestCase {
         XCTAssertEqual(container.title, "search", "the title the shell set gives way to the directory it is in")
     }
 
+    /// A program in front names the tab beside the directory — "nvim ·
+    /// search" — from the line the shell's editor mirrored (OSC 7784) once
+    /// the shell says the command is running (OSC 133;C), and the directory
+    /// alone again once it is done (133;D). The mirror is cleared by the
+    /// editor on accept (an empty 7784 line) before the C: what it had is
+    /// what the tab is named by.
+    func testAProgramInFrontNamesTheTabBesideTheDirectory() {
+        let (container, window) = room(1000, 500, onPane: { _ in
+            Terminal(command: TerminalCommand(argv: ["/bin/zsh", "-f", "-c",
+                "printf '\\033]7;file:///tmp/rooms/search\\033\\\\'; "
+                + "printf '\\033]7784;buf;6;claude;;\\a'; printf '\\033]7784;buf;0;;\\a'; "
+                + "printf '\\033]133;C\\a'; sleep 0.8; printf '\\033]133;D\\a'; sleep 5"]))
+        })
+        defer { container.close(); window.orderOut(nil) }
+
+        let running = expectation(description: "the shell said a command is running")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { running.fulfill() }
+        wait(for: [running], timeout: 5)
+        XCTAssertEqual(container.title, "claude · search", "the program in front, beside the directory, once the command runs")
+
+        let done = expectation(description: "the shell said the command is done")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { done.fulfill() }
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(container.title, "search", "the directory alone again at the prompt")
+    }
+
+    /// The program a line runs is its first word that is a command: past
+    /// assignments and the wrappers that pass a command on, said by its own
+    /// name wherever it was reached by; a wrapper followed by an option
+    /// stays, and a line with no command names nothing.
+    func testTheProgramOfALineIsItsFirstCommandWord() {
+        XCTAssertEqual(Terminal.program(of: "nvim Sources/Search/Tab.swift"), "nvim")
+        XCTAssertEqual(Terminal.program(of: "  /opt/homebrew/bin/codex  "), "codex")
+        XCTAssertEqual(Terminal.program(of: "FOO=1 sudo /usr/local/bin/pi"), "pi")
+        XCTAssertEqual(Terminal.program(of: "env TERM=xterm nohup make build"), "make")
+        XCTAssertEqual(Terminal.program(of: "sudo -u me nvim"), "sudo", "an option after a wrapper: the wrapper is what can be said")
+        XCTAssertEqual(Terminal.program(of: "./run.sh --all"), "run.sh")
+        XCTAssertNil(Terminal.program(of: "   "))
+        XCTAssertNil(Terminal.program(of: "FOO=bar"), "an assignment alone runs nothing")
+    }
+
+    /// The mark can carry the line itself (OSC 133;C;<line>, escaped as the
+    /// dock escapes its own) — the one source there is with the dock off,
+    /// where no 7784 ever comes.
+    func testAProgramNamedByTheMarkAlone() {
+        let (container, window) = room(1000, 500, onPane: { _ in
+            Terminal(command: TerminalCommand(argv: ["/bin/zsh", "-f", "-c",
+                "printf '\\033]7;file:///tmp/rooms/search\\033\\\\'; "
+                + "printf '\\033]133;C;nvim\\a'; sleep 5"]))
+        })
+        defer { container.close(); window.orderOut(nil) }
+
+        let said = expectation(description: "the shell said a command is running")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { said.fulfill() }
+        wait(for: [said], timeout: 5)
+        XCTAssertEqual(container.title, "nvim · search", "the mark's own line, with no dock mirror at all")
+    }
+
+    /// The app's own path with the Input Bar set to In the Grid — the dock
+    /// off, so no 7784 ever comes: the shell's own mark still names the
+    /// program while it runs, and lets go of it at the next prompt.
+    func testAProgramIsNamedWithTheDockOff() throws {
+        let was = TerminalLook.inputBar
+        TerminalLook.inputBar = .inline
+        defer { TerminalLook.inputBar = was }
+        let container = TerminalSplits(directory: "/tmp")
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 400),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.contentView = container
+        window.orderFrontRegardless()
+        container.layoutSubtreeIfNeeded()
+        defer { container.close(); window.orderOut(nil) }
+
+        let terminal = try XCTUnwrap(container.subviews.compactMap { $0 as? TerminalView }.first?.terminal)
+        var waited = 0.0
+        while terminal.cwd == nil, waited < 5 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            waited += 0.05
+        }
+        XCTAssertNotNil(terminal.cwd, "the integration said where it is (OSC 7)")
+        XCTAssertEqual(container.title, "tmp", "at the prompt: the directory alone")
+
+        terminal.send("sleep 1.2\n")
+        waited = 0
+        var named = ""
+        while waited < 2.5 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            waited += 0.05
+            if container.title != "tmp" { named = container.title; break }
+        }
+        XCTAssertEqual(named, "sleep · tmp", "the shell's own mark names it, with no dock mirror at all")
+
+        waited = 0
+        while container.title != "tmp", waited < 4 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            waited += 0.05
+        }
+        XCTAssertEqual(container.title, "tmp", "the directory alone again at the prompt")
+    }
+
     /// A tab is called by the directory the keys are in — the directory's
     /// own name, home said as "~" — with the count of panes beside it,
     /// following the keys between panes. The shells here say where they

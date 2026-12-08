@@ -573,7 +573,7 @@ final class TerminalDraw {
                 )
                 if GlyphAtlas.isColour(square.char) { record.flags |= 64 }
             }
-            var fore = theme.fore(square.ink.foreground)
+            var fore = theme.fore(square.ink.foreground, bold: square.ink.bold)
             var back = theme.fore(square.ink.background)
             if square.ink.inverse { swap(&fore, &back) }
             if hid { record.glyph = 0 }
@@ -791,8 +791,16 @@ final class TerminalDraw {
         )
 
         /// A paint, packed for the shader. Zero is the theme's own colour —
-        /// the ink for words, no background for a cell without one.
-        func fore(_ paint: Paint) -> UInt32 {
+        /// the ink for words, no background for a cell without one. A bold
+        /// word in one of the palette's first eight wears the bright eight
+        /// instead, when the setting asks (see TerminalLook.brightBold): the
+        /// "brighten bold text" every terminal has, and what a TUI's `1;31`
+        /// means by a red made stronger. Never the background's: a bold
+        /// word does not repaint the cell it sits on.
+        func fore(_ paint: Paint, bold: Bool = false) -> UInt32 {
+            if bold, TerminalLook.brightBold, case .ansi(let index) = paint, index < 8 {
+                return packed[Int(index) + 8]
+            }
             switch paint {
             case .plain:
                 return 0

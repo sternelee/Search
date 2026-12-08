@@ -49,6 +49,16 @@ struct AtRest: Equatable {
         return rest
     }
 
+    /// What a tab says at rest: nothing at all for a shell. Its address is
+    /// a working directory, not a page's origin — said as a file it would
+    /// put the folder in the title's place and keep the title (the program
+    /// and that same folder) for a hover, so a running `nvim` looked like
+    /// it had never been named at all.
+    @MainActor static func said(_ tab: Tab, always: Bool) -> AtRest? {
+        guard !tab.isTerminal else { return nil }
+        return said(tab.restAddress, always: always)
+    }
+
     @MainActor private static func isNewTabPage(_ url: URL) -> Bool {
         guard #available(macOS 15.4, *), let page = Extensions.shared.newTabPage else { return false }
         return url.scheme == page.scheme && url.host() == page.host() && url.path == page.path

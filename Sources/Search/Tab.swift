@@ -1335,8 +1335,11 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
 
     /// A tab that has never been anywhere shows the address field instead of a
     /// page. It still owns a web view — built now, warm by the time it's needed.
-    /// A shell is somewhere already, and never blank.
-    var isBlank: Bool { shell == nil && address == nil && page == nil }
+    /// A shell is somewhere already, and never blank — not even one brought
+    /// back with the session and not started yet: ⌘T reuses the blank it
+    /// finds, and a link goes into the blank in front, and neither may land
+    /// on a terminal.
+    var isBlank: Bool { !isTerminal && address == nil && page == nil }
 
     /// A tab with a web page — loaded, on its way or asleep — as opposed to
     /// an empty one, one of Search's own pages, or a shell.
@@ -1345,7 +1348,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// True when there is a page to act on. Not a shell: a shell is typed
     /// at, and every page command — reload, find, print — quietly declines
     /// rather than building a web view nothing asked for.
-    var hasPage: Bool { shell == nil && !isBlank }
+    var hasPage: Bool { !isTerminal && !isBlank }
 
     // MARK: - Search's own pages (see InternalPages.swift)
 

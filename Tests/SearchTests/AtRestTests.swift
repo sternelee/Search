@@ -164,4 +164,19 @@ final class AtRestTests: XCTestCase {
         XCTAssertNotNil(AtRest.said(URL(string: "http://example.com/"), always: false))
         XCTAssertNil(AtRest.said(URL(string: "about:blank"), always: true))
     }
+
+    /// A shell says nothing at rest: its address is a directory, and said
+    /// as a file it put the folder in the title's place — the program's
+    /// name (nvim · search) only came back on hover. A page still says its
+    /// site.
+    @MainActor
+    func testAShellSaysNothingAtRest() throws {
+        let shell = Tab(bench: true, terminal: true)
+        XCTAssertNil(AtRest.said(shell, always: true), "a terminal has no page address to say")
+
+        let page = Tab(bench: true)
+        page.restore(url: try XCTUnwrap(URL(string: "https://gist.github.com/someone/abc")), title: "Gist")
+        XCTAssertNotNil(AtRest.said(page, always: true), "a page still says its site")
+        XCTAssertNil(AtRest.said(page, always: false), "and only a warning with the setting off")
+    }
 }

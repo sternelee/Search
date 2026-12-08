@@ -1063,7 +1063,7 @@ private struct TabPill: View, Equatable {
     /// a name cut down to "…" says nothing, so the title stands in for it.
     /// A warning is said however little room there is, the lock first.
     private var rest: AtRest? {
-        guard live && !editing, let said = AtRest.said(tab.restAddress, always: prefs.showsAddress) else { return nil }
+        guard live && !editing, let said = AtRest.said(tab, always: prefs.showsAddress) else { return nil }
         return said.warns || titleRoom - AtRestLine.besideName(said, size: 12.5) >= Metrics.tabTitleRoom ? said : nil
     }
     private var atRest: Bool { rest != nil }
@@ -1244,7 +1244,7 @@ private struct TabPill: View, Equatable {
                 TabAddressField(browser: browser)
                     .frame(height: 16)
             } else {
-                if tab.isTerminal || !tab.isBlank {
+                if !tab.isBlank {
                     Mark(icon: prefs.glyph == .icons ? tab.mark : nil, letter: tab.monogram, size: Metrics.tabMark, dim: dim,
                          contrast: prefs.highContrastText)
                         .modifier(SleepMoon(visible: tab.showsSleepMoon))

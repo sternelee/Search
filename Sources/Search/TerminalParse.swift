@@ -28,6 +28,13 @@ enum Notice: Equatable {
     /// still arrive by the screen; this is the mirror of the line being
     /// edited, which the screen holds underneath the veil.
     case dock(Dock)
+    /// OSC 133;C — the shell has started the command whose line the editor
+    /// mirrored last, with the line itself said beside the mark (the dock's
+    /// mirror is no source at all with the Input Bar set to In the Grid) —
+    /// and 133;D, or the next 133;A: it is done, or a prompt came without
+    /// its end. What names a tab while a program is in front (see
+    /// Terminal.running); the screen's own marks are made beside it.
+    case command(running: Bool, line: String?)
 }
 
 /// The shell's line, as its editor reported it (OSC 7784): the text, the
@@ -804,10 +811,24 @@ final class Parser {
             // command running, D done, with the exit when it says one).
             guard parts.count > 1 else { break }
             switch parts[1] {
-            case "A": screen.markPrompt()
+            // The marks go to the screen, and the ones that change what is
+            // running are said aloud too: a tab is named by the program in
+            // front while there is one (see Terminal.running). A prompt
+            // (A) ends whatever ran before it as well, for a shell whose D
+            // never came.
+            case "A":
+                screen.markPrompt()
+                say?(.command(running: false, line: nil))
             case "B": break
-            case "C": screen.markCommand()
-            case "D": screen.markEnd(exit: parts.count > 2 ? Int32(parts[2]) : nil)
+            case "C":
+                screen.markCommand()
+                // The line, when the shell said it (escaped as the dock
+                // escapes its own): the one source there is with the dock
+                // off.
+                say?(.command(running: true, line: parts.count > 2 ? Parser.docked(parts[2]) : nil))
+            case "D":
+                screen.markEnd(exit: parts.count > 2 ? Int32(parts[2]) : nil)
+                say?(.command(running: false, line: nil))
             default: break
             }
         case 7784:

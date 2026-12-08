@@ -18,6 +18,16 @@ final class TerminalTabTests: XCTestCase {
         _ = NSApplication.shared
     }
 
+    override func tearDown() {
+        // One world for the whole run: the session one test writes is the
+        // session the next test's Browser restores — and a terminal tab
+        // brought back that way is a tab the next test did not ask for
+        // (see testANewTabDoesNotLandOnATerminalNotStartedYet). Every test
+        // starts from nothing.
+        Session.write(now: true, Session.Shape(tabs: [], active: 0))
+        super.tearDown()
+    }
+
     /// A terminal tab never builds a web view — not when asked to reload,
     /// go back or forward, or zoom — and starts its shell with its view.
     func testTerminalTabRunsShellInsteadOfPage() throws {
@@ -256,6 +266,26 @@ final class TerminalTabTests: XCTestCase {
         XCTAssertEqual(browser.terminalPanes, 0)
         XCTAssertNil(browser.active?.built, "no page was built to decline with")
         XCTAssertEqual(browser.tabs.count, 1)
+    }
+
+    /// A terminal not started yet — one brought back with the session, its
+    /// shell made on the first click — is not the blank ⌘T reuses: a new tab
+    /// opens beside it, and the terminal keeps its place in the row. (Before,
+    /// ⌘T landed on the terminal itself: it read as blank until its shell
+    /// ran.)
+    func testANewTabDoesNotLandOnATerminalNotStartedYet() {
+        let browser = Browser(record: WindowRecord())
+        defer { browser.closeAll() }
+        browser.newTerminal()
+        let terminal = browser.active
+        XCTAssertNotNil(terminal)
+        XCTAssertNil(terminal?.madeShell, "not started: nothing was clicked")
+        XCTAssertFalse(terminal?.isBlank ?? true, "a terminal is never blank, started or not")
+
+        browser.newTab()
+        XCTAssertEqual(browser.active?.isTerminal, false, "⌘T opened a page, not the terminal")
+        XCTAssertEqual(browser.tabs.count, 2, "and the terminal is still there")
+        XCTAssertTrue(browser.tabs.contains { $0 === terminal })
     }
 
     /// ⌘+ and ⌘− grow a terminal's face rather than its page — one point
