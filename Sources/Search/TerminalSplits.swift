@@ -775,9 +775,8 @@ final class TerminalSplits: NSView, ObservableObject {
         }
 
         // The hairline goes only round the pane the keys are in, and only
-        // when there is more than one to tell apart. It comes and goes
-        // with the same fade the page panes' own cue has, unless the Mac
-        // is told to keep its movements still.
+        // when there is more than one to tell apart. It comes and goes with
+        // a short fade, unless the Mac is told to keep its movements still.
         let lit = panes.count > 1
         if lit, let rect = layout.panes[focused] {
             if cue == nil {
@@ -791,9 +790,8 @@ final class TerminalSplits: NSView, ObservableObject {
         if let cue { fade(cue, to: lit) }
     }
 
-    /// The cue's own coming and going: the fade the page panes' cue has
-    /// too (PaneStage), and none at all when the Mac is told to keep its
-    /// movements still.
+    /// The cue's own coming and going: a short fade, and none at all when
+    /// the Mac is told to keep its movements still.
     private func fade(_ cue: FocusCue, to lit: Bool) {
         guard cueLit != lit else { return }
         cueLit = lit
@@ -1098,5 +1096,26 @@ final class TerminalDivider: NSView {
         guard onStep != nil else { return false }
         onStep?(-0.05)
         return true
+    }
+}
+
+/// A hairline round the pane the keys go to, with more than one up. Mid-grey,
+/// which shows on a light theme and a dark one alike; drawn rather than a
+/// layer's border, so a picture of the window has it too. It takes no clicks.
+/// The page panes' own cue is gone (Split View draws no frame round the page
+/// with the keys); a terminal's panes keep theirs, as the pane with the keys
+/// is otherwise told by nothing but the caret.
+final class FocusCue: NSView {
+    /// Round, when the panes are cards.
+    var corner: CGFloat = 0 { didSet { if corner != oldValue { needsDisplay = true } } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.NS.muted.withAlphaComponent(0.55).setStroke()
+        let inner = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let line = corner > 0
+            ? NSBezierPath(roundedRect: inner, xRadius: corner - 0.5, yRadius: corner - 0.5)
+            : NSBezierPath(rect: inner)
+        line.lineWidth = 1
+        line.stroke()
     }
 }

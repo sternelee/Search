@@ -7,23 +7,9 @@ import XCTest
 /// runs a hidden probe: made here they would land in xctest's own container.
 @MainActor
 final class ProfilesTests: XCTestCase {
-    private static var world: String?
-
     override class func setUp() {
         super.setUp()
-        let name = "profiles-tests-\(UUID().uuidString.lowercased().prefix(8))"
-        world = name
-        setenv("SEARCH_PROBE", name, 1)
-    }
-
-    override class func tearDown() {
-        Disk.drain()
-        if let world, Store.world == world {
-            try? FileManager.default.removeItem(at: Store.folder)
-            UserDefaults(suiteName: "com.officecommun.search.test.\(world)")?.removePersistentDomain(forName: "com.officecommun.search.test.\(world)")
-        }
-        unsetenv("SEARCH_PROBE")
-        super.tearDown()
+        TestWorld.enter()
     }
 
     private func def(_ letter: String) -> PinDef {
@@ -70,6 +56,30 @@ final class ProfilesTests: XCTestCase {
         Store.settings.set(true, forKey: "spaces.orderKept")
         Spaces.write([work, Space.first()])
         XCTAssertEqual(Spaces.read(profile: Profile.personalID).map(\.id), [work.id, Space.firstID])
+    }
+
+    func testSettingsProfileMovesPersistAndChangeMergedSpaceOrder() {
+        let orderKept = Store.settings.object(forKey: "spaces.orderKept")
+        defer { Store.settings.set(orderKept, forKey: "spaces.orderKept") }
+        let made = Profiles.shared.add(named: "Ordered profile")
+        defer { Profiles.shared.delete(made.id) }
+        let second = Space(id: UUID(), name: "Second", colour: 0, profile: made.id)
+        Spaces.write(Spaces.read() + [second])
+        let prefs = Shared.prefs
+        let oneWindow = prefs.profilesInOneWindow
+        defer { prefs.profilesInOneWindow = oneWindow }
+        prefs.profilesInOneWindow = true
+        let browser = Browser(record: WindowRecord(space: Space.firstID))
+        defer { browser.closeAll() }
+
+        let before = Profiles.shared.list.map(\.id)
+        Profiles.shared.move(made.id, by: -1)
+        var expected = before
+        expected.swapAt(expected.count - 1, expected.count - 2)
+        XCTAssertEqual(Profiles.shared.list.map(\.id), expected)
+        XCTAssertEqual(Profiles.read().map(\.id), expected)
+        let expectedSpaces = expected.flatMap { Spaces.read(profile: $0).map(\.id) }
+        XCTAssertEqual(browser.everySpace.map(\.id), expectedSpaces)
     }
 
     func testAFileWithoutTheFirstSpaceStillLeavesItsHomeReachable() throws {

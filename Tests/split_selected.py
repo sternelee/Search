@@ -105,12 +105,13 @@ def case_one_and_three(t):
     empty = blanks(state())
     st = pick(a, b, c)
     t.ok("three picked: all three", sorted(st["selected"]) == sorted([a, b, c]), st["selected"])
-    t.ok("three picked: no pair on offer (the item is off)", st["pickedPair"] == [], st["pickedPair"])
+    # A split holds up to four pages since 1.0.13: three picked go side
+    # by side (Open 3 Tabs in Split View), not two.
+    t.ok("three picked: no pair, a split of the three on offer",
+         st["pickedPair"] == [] and st.get("pickedSplit") == [a, b, c], (st["pickedPair"], st.get("pickedSplit")))
     st = sv.sp("pairPicked", id=a)
-    t.ok("three picked: the menu's action does nothing", pairs(st) == [] and sorted(st["selected"]) == sorted([a, b, c]), (pairs(st), st["selected"]))
-    st = sv.sp("start")
-    new = [x for x in blanks(st) if x not in empty]
-    t.ok("three picked: ⌥⌘N splits the page in front, as before", len(new) == 1 and pairs(st) == [[d, new[0]]], (pairs(st), new))
+    t.ok("three picked: Open 3 Tabs in Split View puts them side by side", pairs(st) == [[a, b, c]], (pairs(st), st["selected"]))
+    t.ok("three picked: no new empty page", [x for x in blanks(st) if x not in empty] == [], blanks(st))
 
 
 def case_pins_private_off(t):
@@ -122,11 +123,13 @@ def case_pins_private_off(t):
     st = pick(p, a)
     t.ok("pin and a tab: pair on offer", st["pickedPair"] == [p, a], st["pickedPair"])
     st = sv.sp("pairPicked", id=a)
-    t.ok("pin and a tab: the pin stays out of the pair", not any(p in x for x in pairs(st)), pairs(st))
-    copy = [x["id"] for x in st["tabs"] if x["url"].endswith("/p") and x["id"] != p]
-    t.ok("pin and a tab: its page goes in on the left, beside a", copy and pairs(st) == [[copy[0], a]], (pairs(st), copy))
+    # The pin's own page goes in, as it is, and the pin keeps a fresh tab
+    # at its page (#1573).
+    fresh = [x for x in st["pins"] if next(y["url"] for y in st["tabs"] if y["id"] == x).endswith("/p")]
+    t.ok("pin and a tab: the pin stays out of the pair", len(fresh) == 1 and p not in st["pins"] and not any(fresh[0] in x for x in pairs(st)), (st["pins"], pairs(st)))
+    t.ok("pin and a tab: its own page goes in on the left, beside a", pairs(st) == [[p, a]], pairs(st))
     o = sv.order(st)
-    t.ok("pin and a tab: the pair is where a was", copy and o.index(copy[0]) + 1 == o.index(a) and o.index(b) == o.index(a) + 1, o)
+    t.ok("pin and a tab: the pair is where a was", o.index(p) + 1 == o.index(a) and o.index(b) == o.index(a) + 1, o)
     t.ok("pin and a tab: a has the keys, the selection cleared", st["activeID"] == a and st["selected"] == [], (st["activeID"], st["selected"]))
 
     # A private tab and an ordinary one never share a pair.

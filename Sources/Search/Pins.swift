@@ -25,6 +25,32 @@ struct PinDef: Codable, Equatable {
     /// A row, not a square (see Tab.listed). Nil rather than false, so a
     /// pins file with no rows in it is written as it always was.
     var listed: Bool? = nil
+    /// The folder among the pinned rows that holds it (see PinFolders.swift),
+    /// nil at the top of them. Written only when it is in one, so the file
+    /// is unchanged for anyone with no folders.
+    var folder: UUID? = nil
+    /// The Split View it was pinned in, with the other pins that share it
+    /// (see Browser.pin). Written only for those, so the file is
+    /// unchanged for anyone who never pins one.
+    var pair: UUID? = nil
+    /// The title is the pin's own (Tab.pinTitle): kept wherever the pin
+    /// goes, never the title of the last page it showed, as every pin's
+    /// was until idea 937. Nil for a pin written before, whose title is
+    /// taken once more from its pinned page, then kept.
+    var titled: Bool? = nil
+    /// The pinned Split View's layout, its pages stacked as well as side by
+    /// side (TabSplit.lanes), on its first pin only and only for those: a
+    /// row of pages is drawn from the pins alone, as it always was.
+    var shape: PairShape? = nil
+}
+
+/// A pinned split's layout (see TabSplit): the way its lanes go, how many
+/// pages each holds, and their shares.
+struct PairShape: Codable, Equatable {
+    var axis: TabSplit.Axis
+    var lanes: [Int]
+    var sizes: [Double]
+    var across: [Double]
 }
 
 @MainActor
@@ -65,6 +91,17 @@ enum Pins {
             sharedBy = sharedLists(data)
             return
         }
+        // A pins.json that is there but doesn't read, or one gone while
+        // copies of it are kept (idea 1458): rebuilt from the session files,
+        // it lost every folder, pair and shared pin, and was written over
+        // the one that didn't read. Set aside, and the newest copy that
+        // reads brought back instead.
+        if FileManager.default.fileExists(atPath: file.path) || !Backups.copies(of: file.lastPathComponent).isEmpty,
+           let data = Store.recover(file, reads: { decode($0) != nil }), let saved = decode(data) {
+            bySpace = saved.bySpace
+            sharedBy = sharedLists(data)
+            return
+        }
         for space in Spaces.read() {
             let defs = Session.read(space: space.id).tabs.compactMap { entry -> PinDef? in
                 guard let letter = entry.pin else { return nil }
@@ -99,6 +136,28 @@ enum Pins {
         return true
     }
 
+    /// Pins as another Mac left them (see Sync.swift): each of `spaces`
+    /// given its list and the profile its shared one, and every window
+    /// told of what changed, as when another window changes them.
+    static func adopt(_ defs: [UUID: [PinDef]], in spaces: [UUID], shared: [PinDef], profile: UUID) {
+        load()
+        var changed: [UUID] = []
+        for space in spaces where (bySpace[space] ?? []) != (defs[space] ?? []) {
+            bySpace[space] = defs[space].flatMap { $0.isEmpty ? nil : $0 }
+            changed.append(space)
+        }
+        let sharedChanged = (sharedBy[profile] ?? []) != shared
+        if sharedChanged { sharedBy[profile] = shared.isEmpty ? nil : shared }
+        guard !changed.isEmpty || sharedChanged else { return }
+        save()
+        for space in changed {
+            NotificationCenter.default.post(name: Pins.changed, object: nil, userInfo: ["space": space])
+        }
+        if sharedChanged {
+            NotificationCenter.default.post(name: Pins.changed, object: nil, userInfo: ["shared": true, "profile": profile])
+        }
+    }
+
     /// A profile deleted: the pins its spaces all showed go with it.
     static func forgetShared(of profile: UUID) {
         load()
@@ -108,6 +167,7 @@ enum Pins {
 
     /// A space deleted: its pins go with it.
     static func forget(_ space: UUID) {
+        PinFolders.forget(space)
         guard bySpace.removeValue(forKey: space) != nil else { return }
         save()
     }
@@ -125,7 +185,9 @@ enum Pins {
     /// A space's own pin, shown by every space from now on: at the end of
     /// the shared ones.
     nonisolated static func share(_ id: UUID, own: [PinDef], shared: [PinDef]) -> (own: [PinDef], shared: [PinDef]) {
-        guard let pin = own.first(where: { $0.id == id }) else { return (own, shared) }
+        guard var pin = own.first(where: { $0.id == id }) else { return (own, shared) }
+        // Folders are a space's own: a pin every space shows is in none.
+        pin.folder = nil
         return (own.filter { $0.id != id }, shared + [pin])
     }
 

@@ -30,7 +30,7 @@ struct PasswordsPanel: View {
                                 : "Nothing matches.")
                     }
                 } else {
-                    ScrollView(showsIndicators: false) {
+                    ScrollView {
                         Card {
                             ForEach(Array(browser.shownSites.enumerated()), id: \.element.host) { index, site in
                                 if index > 0 { Rule() }
@@ -158,16 +158,26 @@ struct PasswordsPanel: View {
 
         var body: some View {
             HStack(spacing: 10) {
-                Text(login.user.isEmpty ? "No username" : login.user)
-                    .font(.system(size: 12))
-                    .foregroundStyle(login.user.isEmpty ? Palette.faint : Palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(minWidth: 120, alignment: .leading)
-                    // Selectable, as the password beside it is: a username is
-                    // not a secret, and it is the half of a sign-in you are
-                    // most often asked to type somewhere else.
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(login.user.isEmpty ? "No username" : login.user)
+                        .font(.system(size: 12))
+                        .foregroundStyle(login.user.isEmpty ? Palette.faint : Palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(minWidth: 120, alignment: .leading)
+                        // Selectable, as the password beside it is: a username is
+                        // not a secret, and it is the half of a sign-in you are
+                        // most often asked to type somewhere else.
+                        .textSelection(.enabled)
+
+                    if let http = login.http {
+                        Text((["HTTP sign-in", http.origin] + (http.realm.map { [$0] } ?? [])).joined(separator: " · "))
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.muted)
+                            .lineLimit(2)
+                    }
+                }
+                .frame(minWidth: 120, maxWidth: 220, alignment: .leading)
 
                 // Ten dots whatever it is: the row does not know the length
                 // until the secret is read, and a count that changed with it
@@ -237,21 +247,7 @@ struct PasswordsPanel: View {
                     field("Username", text: $user, tag: 1)
                 }
                 HStack(spacing: 8) {
-                    ZStack(alignment: .leading) {
-                        if password.isEmpty {
-                            Text("Password").foregroundStyle(Palette.ink.opacity(0.3))
-                                .padding(.leading, 10)
-                        }
-                        SecureField("", text: $password)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(Palette.ink)
-                            .focused($focus, equals: 2)
-                            .onSubmit(keep)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                    }
-                    .background(Palette.wash, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    TypedPasswordBox(password: $password, focus: $focus, tag: 2, submit: keep)
                     Pill("Save", filled: true, action: keep)
                         .disabled(Vault.host(of: site).isEmpty || password.isEmpty)
                 }

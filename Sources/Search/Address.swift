@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 // What you type has to be a place. There is no search here, so this either
 // hands back a URL or hands back nothing — and nothing is worth saying out
@@ -9,6 +9,26 @@ enum Address {
     /// mailto:, a custom app link — is somebody else's job and gets refused
     /// here rather than opening a blank tab.
     private static let ours: Set<String> = ["http", "https", "file", "about", "data", InternalPage.scheme]
+
+    /// An address typed for another app, as Safari takes vnc://, ssh:// or
+    /// slack:// from its field: written with a scheme the window can't show,
+    /// that some app on this Mac other than Search opens. Typed by hand, so
+    /// it goes to that app without a question; nothing a page asks for
+    /// comes this way (see Browser.handOff). Nil for anything else, which
+    /// then goes on as before: a search for what was typed.
+    static func otherApp(from typed: String, opener: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }) -> URL? {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.contains(" "), let split = text.range(of: "://") else { return nil }
+        let scheme = text[..<split.lowerBound].lowercased()
+        guard !ours.contains(scheme), !["javascript", "blob", "search"].contains(scheme),
+              scheme.first?.isLetter == true,
+              scheme.allSatisfy({ $0.isLetter || $0.isNumber || "+-.".contains($0) }),
+              let url = URL(string: text), url.scheme?.lowercased() == scheme,
+              let app = opener(url),
+              Bundle(url: app)?.bundleIdentifier != Bundle.main.bundleIdentifier
+        else { return nil }
+        return url
+    }
 
     /// Only committed navigation checks the disk; suggestions and dropped text never do.
     static func file(from typed: String) -> URL? {
@@ -40,7 +60,7 @@ enum Address {
         guard !head.contains("@") else { return nil }   // an email address
         // This Mac by its IPv6 address, [::1]:3000, is a place too.
         if head.hasPrefix("[::1]") { return URL(string: "http://" + text) }
-        let host = head.split(separator: ":").first.map(String.init) ?? String(head)
+        let host = (head.split(separator: ":").first ?? head).lowercased()
         guard looksLikeHost(host) else { return nil }
 
         // A local server almost never has a certificate, so https there is a
@@ -48,11 +68,19 @@ enum Address {
         // on the network by its name, printer.local or homeassistant.local.
         let local = host == "localhost"
             || host.hasSuffix(".localhost")
-            || host.hasSuffix(".local")
+            || lanName(host)
             || host == "127.0.0.1"
             || host == "0.0.0.0"
             || privateRange(host)
         return URL(string: (local ? "http://" : "https://") + text)
+    }
+
+    /// A name that only means something on a home or office network: Bonjour
+    /// (.local) and what routers hand out (.lan, .home, .home.arpa,
+    /// .localdomain, .internal). No certificate authority names these, so
+    /// https there is a failure, not a page.
+    static func lanName(_ host: String) -> Bool {
+        ["local", "lan", "home", "home.arpa", "localdomain", "internal"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
     /// The private ranges, where Docker and many offices put their machines.
@@ -119,6 +147,14 @@ enum Address {
             if back.absoluteString == full || back.absoluteString + "/" == full { return candidate }
         }
         return full
+    }
+
+    /// The full address when the whole field shows its shortened form. A
+    /// partial selection, or text the person has changed, keeps native copy.
+    static func copied(_ text: String, selection: NSRange, from page: URL?) -> String? {
+        guard let page, text == editable(page), selection.location == 0,
+              selection.length == (text as NSString).length else { return nil }
+        return page.absoluteString
     }
 
     /// An address as a row shows it: without a leading www.

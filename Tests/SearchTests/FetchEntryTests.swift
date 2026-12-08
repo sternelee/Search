@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import WebKit
 import XCTest
@@ -53,6 +54,45 @@ final class FetchEntryTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(Fetches().beginResume(entry)?.resumeData), Data([1, 2, 3]))
     }
 
+    func testAFileThatCannotBeCreatedOffersRetryNotResume() async throws {
+        let webView = makeWebView()
+        let request = URLRequest(url: URL(string: "https://example.test/archive.zip")!)
+        let entry = FetchEntry(name: "archive.zip", request: request, webView: webView)
+        entry.failed(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotCreateFile), resumeData: Data([1, 2, 3]))
+
+        XCTAssertEqual(entry.state, .failed)
+        XCTAssertFalse(entry.canResume)
+        XCTAssertTrue(entry.canRetry)
+    }
+
+    func testADownloadThatStopsMovingSaysStalledUntilBytesComeAgain() async throws {
+        let entry = FetchEntry(name: "archive.zip", request: nil, webView: makeWebView())
+        entry.stallAfter = 0.05
+        let progress = Progress(totalUnitCount: 100)
+        progress.completedUnitCount = 10
+        entry.record(progress, trackFile: false)
+        XCTAssertFalse(entry.stalled)
+
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(entry.stalled)
+
+        progress.completedUnitCount = 20
+        entry.record(progress, trackFile: false)
+        XCTAssertFalse(entry.stalled)
+    }
+
+    func testAStalledDownloadThatFailsIsNoLongerStalled() async throws {
+        let entry = FetchEntry(name: "archive.zip", request: nil, webView: makeWebView())
+        entry.stallAfter = 0.05
+        let progress = Progress(totalUnitCount: 100)
+        progress.completedUnitCount = 10
+        entry.record(progress, trackFile: false)
+        entry.failed(NSError(domain: "DownloadFixture", code: 1), resumeData: nil)
+
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(entry.stalled)
+    }
+
     func testPauseWithoutResumeDataBecomesRetryableWithVisibleReason() async throws {
         let webView = makeWebView()
         let request = URLRequest(url: URL(string: "https://example.test/archive.zip")!)
@@ -64,6 +104,28 @@ final class FetchEntryTests: XCTestCase {
         XCTAssertFalse(entry.canResume)
         XCTAssertTrue(entry.canRetry)
         XCTAssertTrue(try XCTUnwrap(entry.errorDescription).contains("doesn't let this download pause"))
+    }
+
+    func testACancelInFlightRedrawsTheRow() {
+        let entry = FetchEntry(name: "archive.zip", request: nil, webView: nil)
+        _ = entry.preparingToStop(.pause)
+        XCTAssertEqual(entry.stopping, "Pausing…")
+        var redraws = 0
+        let watching = entry.objectWillChange.sink { redraws += 1 }
+
+        // What upgradeStopToCancel does when Cancel is pressed mid-pause.
+        entry.pendingStop = .cancel
+
+        XCTAssertEqual(redraws, 1)
+        XCTAssertEqual(entry.stopping, "Cancelling…")
+        watching.cancel()
+    }
+
+    func testCancelSaysCancellingWhileItStops() {
+        let entry = FetchEntry(name: "archive.zip", request: nil, webView: nil)
+        _ = entry.preparingToStop(.cancel)
+        XCTAssertEqual(entry.state, .pausing)
+        XCTAssertEqual(entry.stopping, "Cancelling…")
     }
 
     func testBeginResumeRejectsDuplicateActionWhileWebKitStarts() async throws {

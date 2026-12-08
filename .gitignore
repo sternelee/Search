@@ -14,3 +14,4 @@ __pycache__/
 *.p12
 *.mobileprovision
 .pi
+.alma-snapshots

@@ -9,12 +9,20 @@ final class LocalPageServer {
         var status = "200 OK"
         var type: String
         var body: String
+        var withoutLength = false
+        var slowly = false
+        var bytes: Data?
+        var authorization: String? = nil
+        var realm = "Test sign-in"
+        var headers: [String: String] = [:]
     }
 
     private let socket: Int32
     private let source: DispatchSourceRead
     private let lock = NSLock()
     private var asked: [String] = []
+    private var heads: [String: String] = [:]
+    private var sentBodies: [String: Int] = [:]
     private var stopped = false
     private let pages: [String: Page]
     let port: UInt16
@@ -68,11 +76,26 @@ final class LocalPageServer {
         URL(string: "http://127.0.0.1:\(port)\(path)")!
     }
 
+    func header(_ name: String, of path: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let prefix = name.lowercased() + ":"
+        return heads[path]?.components(separatedBy: "\r\n").dropFirst().first {
+            $0.lowercased().hasPrefix(prefix)
+        }.map { String($0.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces) }
+    }
+
     /// Every path asked for, in order.
     var requests: [String] {
         lock.lock()
         defer { lock.unlock() }
         return asked
+    }
+
+    func bytesSent(_ path: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sentBodies[path] ?? 0
     }
 
     func stop() {
@@ -115,16 +138,39 @@ final class LocalPageServer {
         let path = URLComponents(string: "http://fixture\(target)")?.path ?? String(target)
         lock.lock()
         asked.append(path)
+        heads[path] = header
         lock.unlock()
 
         let page = pages[path] ?? Page(status: "404 Not Found", type: "text/html",
                                        body: "<!doctype html><title>Not found</title><p>Nothing here</p>")
-        let body = Data(page.body.utf8)
+        if let required = page.authorization,
+           !header.components(separatedBy: "\r\n").contains(where: {
+               let parts = $0.split(separator: ":", maxSplits: 1)
+               return parts.count == 2 && parts[0].lowercased() == "authorization"
+                   && parts[1].trimmingCharacters(in: .whitespaces) == required
+           }) {
+            _ = send(client, Data("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"\(page.realm)\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            return
+        }
+        let body = page.bytes ?? Data(page.body.utf8)
         let head = "HTTP/1.1 \(page.status)\r\n"
             + "Content-Type: \(page.type)\r\n"
-            + "Content-Length: \(body.count)\r\n"
+            + page.headers.map { "\($0.key): \($0.value)\r\n" }.joined()
+            + (page.withoutLength ? "" : "Content-Length: \(body.count)\r\n")
             + "Connection: close\r\n\r\n"
-        _ = send(client, Data(head.utf8) + body)
+        guard send(client, Data(head.utf8)) else { return }
+        if !page.slowly {
+            _ = send(client, body)
+            return
+        }
+        for start in stride(from: 0, to: body.count, by: 16 * 1024) {
+            let end = min(start + 16 * 1024, body.count)
+            guard send(client, body.subdata(in: start..<end)) else { return }
+            lock.lock()
+            sentBodies[path] = end
+            lock.unlock()
+            usleep(1000)
+        }
     }
 
     private func send(_ client: Int32, _ data: Data) -> Bool {

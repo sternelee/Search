@@ -26,6 +26,7 @@ final class ExtensionOffscreen: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         // and the pill says it is listening.
         if reasons.contains("USER_MEDIA") { ExtensionCapture.set("_setGetUserMediaRequiresFocus:", false, in: preferences) }
         configuration.preferences = preferences
+        ExtensionSandbox.attach(configuration, for: context)
         let document = ExtensionOffscreen(context: context, url: url, reasons: Set(reasons), configuration: configuration)
         // Reserve the slot before yielding, so simultaneous creates cannot
         // leave two pages alive for one extension.
@@ -259,6 +260,14 @@ final class ExtensionOffscreen: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
         guard records, let browser = Browsers.front else { return decisionHandler(.deny) }
         browser.askedForCapture(webView, origin: origin, frame: frame, type: type, decisionHandler: decisionHandler)
+    }
+
+    /// navigator.permissions for the camera or microphone: what was answered
+    /// for the extension (Browser.extensionPermission, #2122).
+    @objc(_webView:queryPermission:forOrigin:completionHandler:)
+    func webView(_ webView: WKWebView, queryPermission name: String, forOrigin origin: WKSecurityOrigin,
+                 completionHandler: @escaping (WKPermissionDecision) -> Void) {
+        completionHandler(records ? Browser.extensionPermission(name, origin: origin, in: webView) : .prompt)
     }
 
     /// Recording the screen: only Search's own call (ExtensionCapture), with

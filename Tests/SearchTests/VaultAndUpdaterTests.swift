@@ -93,6 +93,35 @@ final class VaultAndUpdaterTests: XCTestCase {
         )
     }
 
+    func testACheckThatFindsNothingLeavesASwapUnderWay() {
+        let next = release(minimum: nil)
+        XCTAssertEqual(Updater.nothingNewer(after: .fetching(next)), .fetching(next))
+        XCTAssertEqual(Updater.nothingNewer(after: .ready(next)), .ready(next))
+        XCTAssertEqual(Updater.nothingNewer(after: .waiting(next)), .none)
+        XCTAssertEqual(Updater.nothingNewer(after: .offered(next)), .none)
+    }
+
+    /// An update that failed to go in after its download isn't fetched
+    /// again at every hourly look: 1.0.23 fetched the whole ZIP every hour
+    /// on a Mac where it never went in.
+    func testAFailedUpdateIsFetchedAgainOnlyOnceADay() {
+        let next = release(minimum: nil)
+        let now = Date(), hour = 3600.0, day = 24 * hour
+        func failed(_ ago: Double, count: Int = 1, build: Int? = nil, sha: String? = nil) -> Updater.Failure {
+            (build ?? next.build, sha ?? next.sha256, now.addingTimeInterval(-ago), count)
+        }
+        XCTAssertTrue(Updater.retries(next, failed: nil, now: now))
+        XCTAssertFalse(Updater.retries(next, failed: failed(hour), now: now))
+        XCTAssertTrue(Updater.retries(next, failed: failed(day + hour), now: now))
+        XCTAssertFalse(Updater.retries(next, failed: failed(day + hour, count: 2), now: now), "two days after a second failure")
+        XCTAssertTrue(Updater.retries(next, failed: failed(3 * day, count: 2), now: now))
+        XCTAssertFalse(Updater.retries(next, failed: failed(6 * day, count: 9), now: now), "a week at most")
+        XCTAssertTrue(Updater.retries(next, failed: failed(7 * day + hour, count: 9), now: now))
+        XCTAssertTrue(Updater.retries(next, failed: failed(-day), now: now), "a clock set back tries at once")
+        XCTAssertTrue(Updater.retries(next, failed: failed(hour, build: next.build - 1), now: now), "a newer build is tried at once")
+        XCTAssertTrue(Updater.retries(next, failed: failed(hour, sha: "other"), now: now), "a new file under the same build too")
+    }
+
     func testReleaseWithoutAMinimumRunsHere() {
         XCTAssertTrue(release(minimum: nil).runsHere)
     }

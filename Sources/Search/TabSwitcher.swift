@@ -41,6 +41,13 @@ final class TabSwitcher: ObservableObject {
     /// The tabs left, latest first, in every space: going back to a space
     /// finds its order where it was. Kept only while the switcher is on.
     private var recentIDs: [Tab.ID] = []
+    /// The grid's order: the tabs left and the links opened behind the page,
+    /// latest first: of a dozen links opened from one page, the newest keep
+    /// their cards and the oldest go out. A link never on screen was never
+    /// left, and fell after every tab left, past the tenth card.
+    /// Apart from `recentIDs` so that `lastLeft`, which closing a tab and a
+    /// pin's number go back to, still names only tabs you were on.
+    private var usedIDs: [Tab.ID] = []
     @Published private(set) var candidates: [Tab.ID] = []
     /// The small windows (Little.swift), the one in front first: out of the
     /// grid, beside it, as a moon is beside its planet. They aren't the
@@ -66,6 +73,9 @@ final class TabSwitcher: ObservableObject {
     var panelFrame: CGRect = .zero
     var moonsFrame: CGRect = .zero
     var cardFrames: [Tab.ID: CGRect] = [:]
+    /// The × on the card picked, by its tab: a click there closes the card
+    /// as ⌃W would, whether or not the keys are on.
+    var closeFrames: [Tab.ID: CGRect] = [:]
     /// Where the pointer was when the panel first felt it, and whether it has
     /// gone anywhere since.
     private var rest: CGPoint?
@@ -93,10 +103,15 @@ final class TabSwitcher: ObservableObject {
     /// A click while the panel is up, at a point in the window's top-left
     /// coordinates: on a card, that card is picked; outside the panel, the
     /// switcher goes. True when the click was the switcher's.
-    func click(at point: CGPoint, pick: (Tab.ID) -> Void) -> Bool {
+    func click(at point: CGPoint, pick: (Tab.ID) -> Void, close: ((Tab.ID) -> Void)? = nil) -> Bool {
         guard visible else { return false }
         guard panelFrame.contains(point) || moonsFrame.contains(point) else {
             cancel()
+            return true
+        }
+        // The ×: the card closed, and the switcher stays up.
+        if let close, let id = closeFrames.first(where: { $0.value.contains(point) && ring.contains($0.key) })?.key {
+            close(id)
             return true
         }
         // Between two cards: the switcher's, and nothing happens.
@@ -115,6 +130,9 @@ final class TabSwitcher: ObservableObject {
     private var ring: [Tab.ID] { moonsLead ? moons + candidates : candidates + moons }
 
     private var previewRequests: [Tab.ID: UUID] = [:]
+    /// Tabs just left, to be pictured once the switching stops (see `left`).
+    private var leftBehind: [Tab.ID: Tab] = [:]
+    private var picturing: DispatchWorkItem?
     private var reveal: DispatchWorkItem?
     private var previewRequested = false
     private var generation = UUID()
@@ -130,8 +148,24 @@ final class TabSwitcher: ObservableObject {
     /// Tabs that are gone fall out, and only the ten latest keep a picture.
     func left(_ tab: Tab, alive: Set<Tab.ID>) {
         recentIDs = [tab.id] + recentIDs.filter { $0 != tab.id && alive.contains($0) }
+        usedIDs = [tab.id] + usedIDs.filter { $0 != tab.id && alive.contains($0) }
         prune { kept($0) }
-        if tab.isWeb { requestPreview(of: tab, gesture: nil) }
+        guard tab.isWeb else { return }
+        // Pictured a moment after the switching stops, rather than at it:
+        // the page left had to draw itself for the picture in the very frame
+        // the page arriving needed for its first, and ⌘1–⌘9 hopped along a
+        // row asked for one picture a hop.
+        leftBehind[tab.id] = tab
+        picturing?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let tabs = leftBehind.values
+            leftBehind = [:]
+            picturing = nil
+            for tab in tabs where tab.isWeb { requestPreview(of: tab, gesture: nil) }
+        }
+        picturing = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
     /// The first ⌃Tab of a gesture takes the space's tabs in that order, the
@@ -139,10 +173,10 @@ final class TabSwitcher: ObservableObject {
     /// before this one: a quick press goes back to the last tab, and the
     /// next comes back again. ⇧ starts from the far end, which is the last
     /// moon when there are any: the walk is one ring, grid then moons.
-    func step(row: [Tab.ID], current: Tab.ID, backwards: Bool, moons: [Tab.ID] = []) {
+    func step(row: [Tab.ID], current: Tab.ID, backwards: Bool, moons: [Tab.ID] = [], behindFirst: Bool = false) {
         guard active else {
             guard row.contains(current) else { return }
-            let planet = ordered(row: row, current: current)
+            let planet = ordered(row: row, current: current, behindFirst: behindFirst)
             begin(home: current, planet: planet, moons: moons.filter { !planet.contains($0) },
                   moonsLead: false, backwards: backwards)
             return
@@ -165,17 +199,28 @@ final class TabSwitcher: ObservableObject {
         walk(backwards: backwards)
     }
 
-    /// A row's tabs as the grid shows them: the one on screen, the ones left
-    /// latest first, then the rest in the row's order; ten at most.
-    func ordered(row: [Tab.ID], current: Tab.ID?) -> [Tab.ID] {
+    /// A row's tabs as the grid shows them: the one on screen, the tabs left
+    /// and the links opened behind, latest first, then the rest in the row's
+    /// order; ten at most. Without `behindFirst` (Settings › Tabs) the last
+    /// tab left keeps the second card, so a quick ⌃Tab still goes back to it.
+    func ordered(row: [Tab.ID], current: Tab.ID?, behindFirst: Bool) -> [Tab.ID] {
         let valid = Set(row)
+        let back = behindFirst ? [] : recentIDs.first { $0 != current && valid.contains($0) }.map { [$0] } ?? []
         var seen: Set<Tab.ID> = []
-        return Array(([current].compactMap { $0 } + recentIDs + row)
+        return Array(([current].compactMap { $0 } + back + usedIDs + row)
             .filter { valid.contains($0) && seen.insert($0).inserted }
             .prefix(10))
     }
 
+    /// A link just opened behind the page: the latest in the grid.
+    func openedBehind(_ id: Tab.ID) {
+        usedIDs = [id] + usedIDs.filter { $0 != id }
+    }
+
     private func begin(home: Tab.ID, planet: [Tab.ID], moons: [Tab.ID], moonsLead: Bool, backwards: Bool) {
+        // The tab just left, still waiting for its picture: taken now, for
+        // the card it is about to have.
+        if let picturing { picturing.perform(); picturing.cancel() }
         candidates = planet
         self.moons = Array(moons.prefix(Self.maxMoons))
         self.moonsLead = moonsLead
@@ -240,6 +285,7 @@ final class TabSwitcher: ObservableObject {
         candidates.removeAll { $0 == id }
         moons.removeAll { $0 == id }
         cardFrames[id] = nil
+        closeFrames[id] = nil
         guard ring.count > 1 else { return cancel() }
         if selectedID == id { selectedID = before[(index + 1) % before.count] }
     }
@@ -269,6 +315,7 @@ final class TabSwitcher: ObservableObject {
         panelFrame = .zero
         moonsFrame = .zero
         cardFrames = [:]
+        closeFrames = [:]
         rest = nil
         moved = false
         prune { kept($0) }
@@ -285,6 +332,7 @@ final class TabSwitcher: ObservableObject {
     func reset() {
         cancel()
         recentIDs = []
+        usedIDs = []
         previewRequests = [:]
         if !previews.isEmpty { previews = [:] }
     }
@@ -301,6 +349,14 @@ final class TabSwitcher: ObservableObject {
         return cached.image
     }
 
+    /// A tab's picture, unless it holds no page and kept no picture to wake
+    /// with: a pin put down (or a tab brought back) draws its mark, not the
+    /// page it showed before (#1050).
+    func preview(for tab: Tab) -> NSImage? {
+        guard !tab.asleep || tab.keptPicture != nil else { return nil }
+        return preview(for: tab.id, address: tab.address)
+    }
+
     func cachePreview(_ image: NSImage, for id: Tab.ID, address: URL) {
         let shown = ring.contains(id) || candidates.contains { partners[$0] == id }
         guard kept(id) || (visible && shown) else { return }
@@ -315,11 +371,11 @@ final class TabSwitcher: ObservableObject {
         let firsts = [selectedID].compactMap { $0 } + ring.filter { $0 != selectedID }
         let orderedIDs = firsts.flatMap { id in [id] + [partners[id]].compactMap { $0 } }
         let ordered = orderedIDs.compactMap(tab)
-            .filter { $0.id == current || preview(for: $0.id, address: $0.address) == nil }
+            .filter { $0.id == current || preview(for: $0) == nil }
         for (index, tab) in ordered.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.04) { [weak self, weak tab] in
                 guard let self, let tab, self.generation == token, self.visible else { return }
-                guard tab.id == current || self.preview(for: tab.id, address: tab.address) == nil else { return }
+                guard tab.id == current || self.preview(for: tab) == nil else { return }
                 self.requestPreview(of: tab, gesture: token)
             }
         }
@@ -363,6 +419,9 @@ struct TabSwitcherOverlay: View {
     /// switcher, and each has this over its page. None for a browser's,
     /// which has a switcher of its own.
     var host: Tab.ID?
+    /// The window under it is glass (Browser.glassy): the panels are too.
+    /// Never over a small window, which has none.
+    var glassy = false
     let pick: (Tab.ID) -> Void
 
     /// A moon's card beside a grid card, at its biggest: small, as the
@@ -402,6 +461,9 @@ struct TabSwitcherOverlay: View {
                     // The grid's cards and the moons' both.
                     .onPreferenceChange(CardFrames.self) { frames in
                         MainActor.assumeIsolated { switcher.cardFrames = frames }
+                    }
+                    .onPreferenceChange(CloseFrames.self) { frames in
+                        MainActor.assumeIsolated { switcher.closeFrames = frames }
                     }
                     .onContinuousHover(coordinateSpace: .global) { phase in
                         if case .active(let point) = phase { switcher.hover(at: point) }
@@ -446,7 +508,7 @@ struct TabSwitcherOverlay: View {
             }
         }
         .padding(12)
-        .background(Palette.ground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background { PanelGround(glassy: glassy, style: prefs.glassStyle, cornerRadius: 12) }
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
         .background(GeometryReader { box in
             Color.clear.preference(key: PanelFrame.self, value: box.frame(in: .global))
@@ -492,7 +554,7 @@ struct TabSwitcherOverlay: View {
             }
         }
         .padding(8)
-        .background(Palette.ground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background { PanelGround(glassy: glassy, style: prefs.glassStyle, cornerRadius: 10) }
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
         .background(GeometryReader { box in
             Color.clear.preference(key: MoonsFrame.self, value: box.frame(in: .global))
@@ -527,10 +589,38 @@ struct TabSwitcherOverlay: View {
         }
     }
 
+    private struct CloseFrames: PreferenceKey {
+        static let defaultValue: [Tab.ID: CGRect] = [:]
+        static func reduce(value: inout [Tab.ID: CGRect], nextValue: () -> [Tab.ID: CGRect]) {
+            value.merge(nextValue()) { $1 }
+        }
+    }
+
+    /// The × on the card picked, at its picture's top-left corner as on
+    /// Safari's tab overview. Drawn only: the click is taken before any view
+    /// sees it (TabSwitcher.click), so it reports where it is.
+    @ViewBuilder
+    private func closeMark(_ id: Tab.ID, size: CGFloat = 16) -> some View {
+        if id == switcher.selectedID {
+            Image(systemName: "xmark")
+                .font(.system(size: size * 0.5, weight: .bold))
+                .foregroundStyle(Palette.ink)
+                .frame(width: size, height: size)
+                .background(Palette.ground, in: Circle())
+                .overlay(Circle().strokeBorder(Palette.hairline))
+                .padding(3)
+                .background(GeometryReader { box in
+                    Color.clear.preference(key: CloseFrames.self, value: [id: box.frame(in: .global)])
+                })
+                .accessibilityLabel("Close")
+                .transition(.opacity)
+        }
+    }
+
     private func picture(_ tab: Tab, width: CGFloat, height: CGFloat, mark: CGFloat = 26) -> some View {
         ZStack {
             Palette.hover
-            if let preview = switcher.preview(for: tab.id, address: tab.address) {
+            if let preview = switcher.preview(for: tab) {
                 Image(nsImage: preview)
                     .resizable()
                     .scaledToFill()
@@ -551,6 +641,18 @@ struct TabSwitcherOverlay: View {
             .accessibilityLabel("Muted")
     }
 
+    /// A card whose page is using the camera, the microphone or the screen,
+    /// or an extension recording from it: the call to come back to.
+    @ViewBuilder private func recordingMark(_ tabs: Tab?...) -> some View {
+        if tabs.contains(where: { $0?.onCall == true || $0?.recording == true }) {
+            Image(systemName: "record.circle")
+                .font(.system(size: 10))
+                .foregroundStyle(.red)
+                .help("Using the camera, microphone or screen")
+                .accessibilityLabel("On a call or recording")
+        }
+    }
+
     private func card(_ tab: Tab, width: CGFloat, previewHeight: CGFloat, height: CGFloat) -> some View {
         let partner: Tab? = switcher.partners[tab.id].flatMap(self.tab)
         let caption: String = partner.map { tab.label + " · " + $0.label } ?? tab.label
@@ -566,6 +668,7 @@ struct TabSwitcherOverlay: View {
                 }
                 .frame(width: width - 16, height: previewHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .overlay(alignment: .topLeading) { closeMark(tab.id) }
 
                 HStack(spacing: 6) {
                     if prefs.glyph == .icons, !tab.isBlank {
@@ -576,6 +679,7 @@ struct TabSwitcherOverlay: View {
                         .foregroundStyle(Palette.ink)
                         .lineLimit(1)
                     if tab.muted || partner?.muted == true { mutedMark }
+                    recordingMark(tab, partner)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -605,6 +709,7 @@ struct TabSwitcherOverlay: View {
                 .frame(width: width - 12, height: previewHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Palette.hairline))
+                .overlay(alignment: .topLeading) { closeMark(tab.id, size: 14) }
 
                 HStack(spacing: 4) {
                     Text(tab.label)
@@ -612,6 +717,7 @@ struct TabSwitcherOverlay: View {
                         .foregroundStyle(Palette.ink)
                         .lineLimit(1)
                     if tab.muted { mutedMark }
+                    recordingMark(tab)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }

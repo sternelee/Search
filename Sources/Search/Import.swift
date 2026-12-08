@@ -160,6 +160,22 @@ enum Chromium {
         Source(name: "Opera GX", folder: "com.operasoftware.OperaGX", service: "Opera Safe Storage", account: "Opera", app: "Opera GX.app"),
         Source(name: "Helium", folder: "net.imput.helium", service: "Helium Storage Key", account: "Helium", app: "Helium.app"),
         Source(name: "Comet", folder: "Comet", service: "Comet Safe Storage", account: "Comet", app: "Comet.app"),
+        Source(name: "Thorium", folder: "Thorium", service: "Thorium Safe Storage", account: "Thorium", app: "Thorium.app"),
+        Source(name: "Naver Whale", folder: "Naver/Whale", service: "Whale Safe Storage", account: "Whale", app: "Whale.app"),
+        Source(name: "Island", folder: "Island", service: "Island Safe Storage", account: "Island", app: "Island.app"),
+        Source(name: "Sidekick", folder: "Sidekick", service: "Sidekick Safe Storage", account: "Sidekick", app: "Sidekick.app"),
+        // Yandex keeps its passwords in a store of its own ("Ya Passman
+        // Data", behind a second key), and ChatGPT Atlas keeps its key where
+        // only OpenAI's apps may read it: their bookmarks, history and open
+        // tabs still come. Atlas's profiles are "user-…" folders.
+        Source(name: "Yandex", folder: "Yandex/YandexBrowser", service: "", account: "", app: "Yandex.app", importsPasswords: false),
+        Source(name: "ChatGPT Atlas", folder: "com.openai.atlas/browser-data/host", service: "", account: "", app: "ChatGPT Atlas.app",
+               importsPasswords: false),
+        // Arc-like browsers on Chromium, each with its spaces in files of
+        // its own beside its Chromium folder (ImportSidebars.swift). Yab
+        // keeps its passwords in keychain items of its own, not Chromium's.
+        Source(name: "Ardia", folder: "com.ardia.browser/Chromium", service: "Ardia Safe Storage", account: "Ardia", app: "Ardia.app"),
+        Source(name: "Yab", folder: "Yab/Chromium", service: "", account: "", app: "Yab.app", importsPasswords: false),
     ]
 
     /// Where browsers keep their data: ~/Library/Application Support. A test
@@ -260,8 +276,7 @@ enum Chromium {
     /// nil. The key is asked for once, here, whichever it is.
     static func read(_ source: Source, profile: String? = nil) throws -> Found {
         guard source.importsPasswords else { throw Trouble.unreadable }
-        guard let passphrase = safeStorage(source) else { throw Trouble.noPassphrase }
-        let key = stretch(passphrase)
+        guard let key = storageKey(source) else { throw Trouble.noPassphrase }
 
         var logins: [Login] = []
         var never: [String] = []
@@ -488,7 +503,8 @@ enum Chromium {
             bookmarks: Bookmarks.count(bookmarks(in: source, profile: profile)),
             places: min(limit, places),
             passwords: passwords,
-            extensions: extensions(in: source, profile: profile)
+            extensions: extensions(in: source, profile: profile),
+            session: sessions(in: source, profile: profile)
         )
     }
 
@@ -585,6 +601,11 @@ enum Chromium {
         else { return nil }
         return text
     }
+
+    /// The same, for reading what else a browser keeps behind its key
+    /// (Dia's sidebar, ImportSidebars.swift).
+    static func safeStoragePassphrase(_ source: Source) -> String? { safeStorage(source) }
+    static func stretchedKey(_ passphrase: String) -> [UInt8] { stretch(passphrase) }
 
     /// Chromium's own recipe, unchanged for a decade: PBKDF2 over SHA-1, the
     /// salt "saltysalt", 1003 rounds, sixteen bytes out.
@@ -704,6 +725,10 @@ enum Mozilla {
 
         var id: String { name }
 
+        /// Zen keeps spaces, pins and Essentials of its own (see
+        /// ImportZen.swift); its open tabs then leave its pins behind.
+        var keepsSpaces: Bool { name == "Zen" }
+
         /// Every profile's places.sqlite found on this Mac, newest first, so
         /// the profile in use leads. A folder may point straight at a profile
         /// or at a directory of them.
@@ -719,8 +744,14 @@ enum Mozilla {
                     if FileManager.default.fileExists(atPath: places.path) { out.append(places) }
                 }
             }
+            // One file once, however its folder was spelled: "zen" and "Zen"
+            // are the same folder on a Mac's usual disk.
             var seen = Set<String>()
-            return out.filter { seen.insert($0.path).inserted }.sorted { a, b in
+            return out.filter { file in
+                var info = stat()
+                let key = stat(file.path, &info) == 0 ? "\(info.st_dev):\(info.st_ino)" : file.path
+                return seen.insert(key).inserted
+            }.sorted { a, b in
                 let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
                 let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
                 return da > db
@@ -777,6 +808,10 @@ enum Mozilla {
     static let known: [Source] = [
         Source(name: "Firefox", folders: ["Firefox/Profiles", "Firefox"]),
         Source(name: "Zen", folders: ["zen/Profiles", "Zen/Profiles", "zen", "Zen"]),
+        Source(name: "Floorp", folders: ["Floorp/Profiles", "Floorp"]),
+        Source(name: "LibreWolf", folders: ["librewolf/Profiles", "LibreWolf/Profiles", "librewolf", "LibreWolf"]),
+        Source(name: "Waterfox", folders: ["Waterfox/Profiles", "Waterfox"]),
+        Source(name: "Mullvad Browser", folders: ["MullvadBrowser/Profiles", "MullvadBrowser"]),
     ]
 
     /// Only the Mozilla browsers with a profile to read.
@@ -1099,7 +1134,8 @@ enum Mozilla {
         return ImportSource.Preview(
             bookmarks: Bookmarks.count(bookmarks(in: source, profile: profile)),
             places: min(limit, places),
-            passwords: passwords
+            passwords: passwords,
+            session: sessions(in: source, profile: profile)
         )
     }
 
@@ -1336,11 +1372,14 @@ enum Mozilla {
 enum ImportSource: Identifiable, Hashable {
     case chromium(Chromium.Source)
     case mozilla(Mozilla.Source)
+    /// Orion and Safari: bookmarks and history (see ImportWebKit.swift).
+    case webkit(WebKitBrowser.Source)
 
     var id: String {
         switch self {
         case .chromium(let s): return "chromium-\(s.id)"
         case .mozilla(let s): return "mozilla-\(s.id)"
+        case .webkit(let s): return "webkit-\(s.id)"
         }
     }
 
@@ -1348,6 +1387,7 @@ enum ImportSource: Identifiable, Hashable {
         switch self {
         case .chromium(let s): return s.name
         case .mozilla(let s): return s.name
+        case .webkit(let s): return s.name
         }
     }
 
@@ -1360,6 +1400,7 @@ enum ImportSource: Identifiable, Hashable {
         switch self {
         case .chromium(let s): return Chromium.bookmarkRead(in: s, profile: profile)
         case .mozilla(let s): return Mozilla.bookmarkRead(in: s, profile: profile)
+        case .webkit(let s): return WebKitBrowser.bookmarkRead(in: s, profile: profile)
         }
     }
 
@@ -1367,6 +1408,7 @@ enum ImportSource: Identifiable, Hashable {
         switch self {
         case .chromium(let s): return Chromium.places(in: s, profile: profile, limit: limit)
         case .mozilla(let s): return Mozilla.places(in: s, profile: profile, limit: limit)
+        case .webkit(let s): return WebKitBrowser.places(in: s, profile: profile, limit: limit)
         }
     }
 
@@ -1374,6 +1416,7 @@ enum ImportSource: Identifiable, Hashable {
         switch self {
         case .chromium(let s): return Chromium.icons(in: s, profile: profile, for: urls)
         case .mozilla(let s): return Mozilla.icons(in: s, profile: profile, for: urls)
+        case .webkit: return [:]
         }
     }
 
@@ -1381,12 +1424,50 @@ enum ImportSource: Identifiable, Hashable {
         switch self {
         case .chromium(let s): return try Chromium.read(s, profile: profile)
         case .mozilla(let s): return try Mozilla.read(s, profile: profile)
+        case .webkit: throw Chromium.Trouble.unreadable
         }
     }
 
     var importsPasswords: Bool {
-        if case .chromium(let source) = self { return source.importsPasswords }
+        switch self {
+        case .chromium(let source): return source.importsPasswords
+        case .mozilla: return true
+        // Kept in the Mac's own keychain, not the browser's files.
+        case .webkit: return false
+        }
+    }
+
+    /// Whether its open tabs can be read: not a WebKit browser's.
+    var readsOpenTabs: Bool {
+        if case .webkit = self { return false }
         return true
+    }
+
+    /// What can come over from it at all, whatever it holds now, in the
+    /// order the sheet lists them: the sheet and the Welcome say so beside it.
+    var canBring: [String] {
+        var out = ["bookmarks", "history"]
+        if importsPasswords { out.append("passwords") }
+        switch self {
+        case .chromium(let s) where s.name == "Arc": out.append("spaces & pins")
+        case .mozilla(let s) where s.keepsSpaces: out.append("spaces & pins")
+        case .chromium where keepsMoreSpaces: out.append("spaces & pins")
+        default: break
+        }
+        if readsOpenTabs { out.append("open tabs") }
+        return out
+    }
+
+    /// The same, as a line: "Bookmarks, history, passwords and open tabs".
+    var canBringLine: String {
+        let line = ListFormatter.localizedString(byJoining: canBring)
+        return line.prefix(1).uppercased() + line.dropFirst()
+    }
+
+    /// A WebKit browser's passwords are the Mac's own, in the Passwords app.
+    var passwordsInPasswordsApp: Bool {
+        if case .webkit = self { return true }
+        return false
     }
 
     /// Whether its passwords are behind a key macOS asks about.
@@ -1410,7 +1491,7 @@ enum ImportSource: Identifiable, Hashable {
     var profiles: [Profile] {
         switch self {
         case .chromium(let s):
-            let names = s.localState.names
+            let names = sidebarProfileNames.merging(s.localState.names) { own, _ in own }
             return s.profiles.map(\.lastPathComponent)
                 .filter { !["Guest Profile", "System Profile"].contains($0) }
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -1421,6 +1502,10 @@ enum ImportSource: Identifiable, Hashable {
             return s.files.map { $0.deletingLastPathComponent().lastPathComponent }
                 .filter { seen.insert($0).inserted }
                 .map { Profile(id: $0, name: names[$0] ?? $0) }
+        case .webkit(let s):
+            let names = s.names
+            return s.profiles.map(\.lastPathComponent)
+                .map { Profile(id: $0, name: names[$0] ?? ($0 == "Defaults" ? "Default" : $0)) }
         }
     }
 
@@ -1443,6 +1528,8 @@ enum ImportSource: Identifiable, Hashable {
             if let usual = s.ini.usual, ids.contains(usual) { return usual }
             // The files come newest first.
             return ids.first
+        case .webkit:
+            return ids.first
         }
     }
 
@@ -1456,29 +1543,36 @@ enum ImportSource: Identifiable, Hashable {
         var passwords = 0
         /// Chrome Web Store ids, for a Chromium browser.
         var extensions: [String] = []
+        /// The open tabs and tab groups, for a Chromium or Gecko browser: read here,
+        /// off the main thread, and brought in from this as it is.
+        var session = SessionImport.Snapshot()
     }
 
     func preview(profile: String?) -> Preview {
         switch self {
         case .chromium(let s): return Chromium.preview(of: s, profile: profile)
         case .mozilla(let s): return Mozilla.preview(of: s, profile: profile)
+        case .webkit(let s): return WebKitBrowser.preview(of: s, profile: profile)
         }
     }
 
     static func installed() -> [ImportSource] {
         Chromium.installed().map(ImportSource.chromium) + Mozilla.installed().map(ImportSource.mozilla)
+            + WebKitBrowser.installed().map(ImportSource.webkit)
     }
 
-    /// Whether Safari is on this Mac: its data is kept from other apps, so
-    /// the sheet says how to export it instead.
+    /// Whether Safari is on this Mac and its files can't be read here (no
+    /// Full Disk Access, which Search never asks for): then the sheet says
+    /// how to export from it. When they can, it is in the list like any other.
     static var safari: Bool {
         FileManager.default.fileExists(atPath: "/Applications/Safari.app")
+            && !WebKitBrowser.installed().contains { $0.kind == .safari }
     }
 }
 
 /// Import reads validate the opened descriptor, not just a path checked earlier.
 /// JSON has a byte limit both before and during reading, including file growth.
-private enum ImportRead {
+enum ImportRead {
     static let jsonLimit = 64 * 1024 * 1024
 
     static func openRegular(_ url: URL, inside root: URL? = nil, limit: Int? = nil) throws -> Int32 {
@@ -1504,13 +1598,13 @@ private enum ImportRead {
         }
     }
 
-    static func data(_ url: URL, inside root: URL) throws -> Data {
-        let fd = try openRegular(url, inside: root, limit: jsonLimit)
+    static func data(_ url: URL, inside root: URL, limit: Int = jsonLimit) throws -> Data {
+        let fd = try openRegular(url, inside: root, limit: limit)
         defer { close(fd) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         var data = Data()
-        while let chunk = try handle.read(upToCount: min(64 * 1024, jsonLimit - data.count + 1)), !chunk.isEmpty {
-            guard chunk.count <= jsonLimit - data.count else { throw Chromium.Trouble.unreadable }
+        while let chunk = try handle.read(upToCount: min(64 * 1024, limit - data.count + 1)), !chunk.isEmpty {
+            guard chunk.count <= limit - data.count else { throw Chromium.Trouble.unreadable }
             data.append(chunk)
         }
         return data

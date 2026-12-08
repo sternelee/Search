@@ -7,8 +7,15 @@ import SwiftUI
 /// stage says the pages are.
 struct SplitStage: View {
     @ObservedObject var browser: Browser
+    /// Told when the page of a space on its way in is to be drawn
+    /// (Browser.aheadDrawn): watched here alone, so nothing else is drawn
+    /// again for it.
+    @ObservedObject var aheadDrawn: SwipeSide
     /// Each page's corners, as a card (see CardEdge).
     var corner: CGFloat = 0
+    /// Their top two square, under the rows above the page inside the card
+    /// (Toolbar).
+    var squareTop = false
     /// The page lent to WebKit's full screen window, as the window has it:
     /// told with the rest of the chrome, in the same pass (see
     /// ContentView.immersing), never on the stage's own.
@@ -18,10 +25,16 @@ struct SplitStage: View {
     @State private var frames: [Tab.ID: CGRect] = [:]
     /// The page under the pointer, with two up.
     @State private var hovered: Tab.ID?
+    /// The pointer is on a page's controls (SplitControls.swift): they stay
+    /// up even where the stage no longer says it is over that page.
+    @State private var onControls: Tab.ID?
 
     var body: some View {
-        let split = browser.activeSplit
-        let shown: [Tab] = split.map { pair in pair.tabs.compactMap { id in browser.tabs.first { $0.id == id } } }
+        // The page of a space on its way in, already (Browser.pageAhead).
+        let ahead = browser.pageAhead
+        let split = ahead == nil ? browser.activeSplit : nil
+        let shown: [Tab] = ahead.map { [$0] }
+            ?? split.map { pair in pair.tabs.compactMap { id in browser.tabs.first { $0.id == id } } }
             ?? browser.active.map { [$0] } ?? []
         // The stage alone says how big it is; what is drawn over each page
         // follows the frames it reports and has no say. Laid out beside the
@@ -31,8 +44,8 @@ struct SplitStage: View {
         // content, too wide, was centred in it — the column cut off at the
         // left and the pages past the right edge, for good.
         PaneStageView(
-            tabs: shown, split: split, focused: browser.activeID,
-            commit: { id, sizes in browser.setSplitFraction(id, fraction: sizes[0]) },
+            tabs: shown, split: split, focused: ahead?.id ?? browser.activeID,
+            commit: { id, sizes, across in browser.setSplitSizes(id, sizes, across: across) },
             focus: { tab in browser.focusPane(tab) },
             frames: { frames = $0 },
             action: { action in
@@ -48,20 +61,61 @@ struct SplitStage: View {
             accounts: browser.suggesting.map { (browser, $0) },
             pairing: browser.applePairing.map { (browser, $0) },
             corner: corner,
-            immersed: immersed
+            squareTop: squareTop,
+            immersed: immersed,
+            transparent: browser.homeBehindChrome
         )
         .overlay(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 ForEach(shown) { tab in
                     if let frame = frames[tab.id] {
                         PaneLayers(browser: browser, tab: tab, paired: shown.count > 1, width: frame.width,
-                                   hovered: hovered == tab.id, corner: corner)
+                                   hovered: hovered == tab.id, corner: corner, squareTop: squareTop)
                             .frame(width: frame.width, height: frame.height)
                             .offset(x: frame.minX, y: frame.minY)
+                            // At the pages' own frames, never on a spring:
+                            // sprung down to nothing as a tab closed or the
+                            // field came up, they overshot below zero, and
+                            // AppKit got views of negative size on every
+                            // frame before the loop that quit Search (#2139).
+                            .transaction { $0.animation = nil }
                     }
                 }
+                // Move, take out or close the page under the pointer, with
+                // Settings › Keyboard & Mouse › Controls over a page in Split
+                // View on. Not while a tab is carried over the pages.
+                if browser.prefs.splitControls, split != nil, shown.count > 1, drag.preview == nil {
+                    ZStack(alignment: .topLeading) {
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { index, tab in
+                            if let frame = frames[tab.id], hovered == tab.id || onControls == tab.id {
+                                SplitPaneControls(browser: browser, tab: tab, index: index, count: shown.count)
+                                    .onHover { on in onControls = on ? tab.id : (onControls == tab.id ? nil : onControls) }
+                                    .frame(width: frame.width)
+                                    .padding(.top, 8)
+                                    .offset(x: frame.minX, y: frame.minY)
+                                    .transition(.opacity)
+                            }
+                        }
+                    }
+                    .animation(Motion.quick, value: hovered)
+                }
+                // Over a page it could split, before the hand is at an edge
+                // or has stopped: where letting go would split it. Gone once
+                // the split itself is shown.
+                if drag.preview == nil, let over = drag.over, over.browserID == ObjectIdentifier(browser),
+                   let frame = over.whole == nil ? frames[over.targetID]
+                    : shown.compactMap({ frames[$0.id] }).reduce(nil, { ($0 ?? $1).union($1) }) {
+                    SplitDropHint(width: frame.width, height: frame.height, sides: over.whole)
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
                 if let preview = drag.preview, preview.browserID == ObjectIdentifier(browser) {
-                    SplitDropPreview(preview: preview, tabs: browser.tabs)
+                    SplitDropPreview(preview: preview, tabs: browser.tabs,
+                                     split: browser.tabs.first { $0.id == preview.targetID }.flatMap(browser.split(for:)),
+                                     carried: browser.tabs.first { $0.id == preview.sourceID }.flatMap(browser.split(for:)))
                         .transition(.opacity)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -70,6 +124,82 @@ struct SplitStage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .animation(Motion.quick, value: drag.preview)
+        .animation(Motion.quick, value: drag.over)
+    }
+}
+
+/// A page's two sides while a tab is carried over it: the bands that split
+/// it, as wide as TabDrag reads them, tinted with the accent colour and
+/// outlined so they show on any page, white or dark, and the page shows
+/// through. Over the middle, letting go splits nothing; this says so before
+/// it happens. They were white at a third, which a white page swallowed.
+struct SplitDropHint: View {
+    let width: CGFloat
+    /// The page's height: tall enough for two, its top and bottom stack a
+    /// page there, as Arc's do, and are marked between the sides.
+    var height: CGFloat = 0
+    /// The sides marked: every one, or those a whole split takes.
+    var sides: Set<TabDrag.Side>? = nil
+
+    private func has(_ side: TabDrag.Side) -> Bool { sides?.contains(side) ?? true }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if has(.left) { edge } else { Color.clear.frame(width: TabDrag.band(for: width)) }
+            if TabDrag.stacks(height: height), has(.top) || has(.bottom) {
+                VStack(spacing: 0) {
+                    if has(.top) { stack }
+                    Spacer(minLength: 0)
+                    if has(.bottom) { stack }
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                Spacer(minLength: 0)
+            }
+            if has(.right) { edge } else { Color.clear.frame(width: TabDrag.band(for: width)) }
+        }
+    }
+
+    private var edge: some View {
+        SplitDropMark(emphasis: false) {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.system(size: 15, weight: .medium))
+        }
+        .padding(6)
+        .frame(width: TabDrag.band(for: width))
+    }
+
+    private var stack: some View {
+        SplitDropMark(emphasis: false) {
+            Image(systemName: "rectangle.split.1x2")
+                .font(.system(size: 15, weight: .medium))
+        }
+        .padding(6)
+        .frame(height: TabDrag.downBand(for: height))
+    }
+}
+
+/// A place a carried tab would go, seen on any page: an accent tint, an
+/// accent outline, and a thin dark and light rim around it that one or the
+/// other of shows against whatever the page is. `emphasis`: where it will go,
+/// not only where it could.
+struct SplitDropMark<Label: View>: View {
+    let emphasis: Bool
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        ZStack {
+            shape.fill(Color.accentColor.opacity(emphasis ? 0.22 : 0.14))
+            shape.strokeBorder(Color.black.opacity(0.28), lineWidth: emphasis ? 4.5 : 3.5)
+            shape.strokeBorder(Color.white.opacity(0.7), lineWidth: emphasis ? 3.5 : 2.5)
+            shape.strokeBorder(Color.accentColor.opacity(emphasis ? 1 : 0.85), lineWidth: emphasis ? 2.5 : 1.5)
+            label()
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule(style: .continuous).fill(Palette.ground.opacity(0.85)))
+        }
     }
 }
 
@@ -83,6 +213,7 @@ private struct PaneLayers: View {
     var hovered = false
     /// The page's corners, for Search's own pages drawn here (see InternalPages.swift).
     var corner: CGFloat = 0
+    var squareTop = false
 
     private var focused: Bool { browser.activeID == tab.id }
 
@@ -111,18 +242,30 @@ private struct PaneLayers: View {
             // The page's own layers — its cover, the floating video's line,
             // its trouble, the history disc — without the page, which is
             // the stage's.
-            Page(tab: tab, holdsPage: false, corner: corner, browser: browser)
+            Page(tab: tab, holdsPage: false, corner: corner, squareTop: squareTop, browser: browser)
 
             if focused {
-                Omnibox(browser: browser, over: !tab.isBlank, fitted: true, tab: tab.id)
+                if browser.fieldShowing {
+                    CursorGround()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+                }
+                // The window draws its own field and, on a blank tab, the tiles
+                // under it. A second field here could take the keyboard.
+                if !browser.blankFieldOnWindow {
+                    if tab.isBlank { HomeGrid(browser: browser) }
+                    if !(browser.fieldOnWindow && !tab.isBlank), !browser.fieldOverPeek {
+                        Omnibox(browser: browser, over: !tab.isBlank, fitted: true, tab: tab.id,
+                                corner: corner, squareTop: squareTop)
+                    }
+                }
             }
 
             // An empty page of a pair: the field, and the tabs already open,
             // to bring one in. Gone while something is typed, when the field's
             // own list is there.
-            if paired, tab.isBlank, browser.typed.isEmpty {
-                OpenTabs(browser: browser, blank: tab)
-                    .transition(.opacity)
+            if paired, tab.isBlank {
+                OpenTabsUntilTyped(typing: browser.typing, browser: browser, blank: tab)
             }
 
             // What this page asked, over this page alone.
@@ -139,7 +282,12 @@ private struct PaneLayers: View {
         .overlay {
             // Over the page the link is on, focused or not.
             if browser.prefs.showsLinks {
-                LinkBubble(status: browser.linkStatus, page: paired ? tab.built : nil)
+                // Beside the downloads tab at the window's edge, not under
+                // it (DownloadFlight.swift).
+                let room = browser.downloadsEdge ? DownloadFlight.edgeRoom : 0
+                let right = browser.prefs.sidebar && browser.prefs.sidePosition == .right
+                LinkBubble(status: browser.linkStatus, page: paired ? tab.built : nil,
+                           leadingRoom: right ? 0 : room, trailingRoom: right ? room : 0)
             }
         }
         // The accounts under a sign-in box are the stage's (PaneStage.showAccounts):
@@ -158,20 +306,67 @@ private struct PaneLayers: View {
     }
 }
 
-private struct SplitDropPreview: View {
+struct SplitDropPreview: View {
     let preview: TabDrag.Preview
     let tabs: [Tab]
+    /// The split the page under the hand is in, which the carried tab
+    /// joins: its pages are shown with the carried one among them.
+    var split: TabSplit? = nil
+    /// The split the carried tab is in, which comes with it whole.
+    var carried: TabSplit? = nil
 
-    private var target: Tab? { tabs.first { $0.id == preview.targetID } }
-    private var carried: String {
+    private var carriedTitle: String {
         let label = tabs.first { $0.id == preview.sourceID }?.label ?? ""
         return label.isEmpty ? "New Tab" : label
     }
 
+    /// Where the carried tab stands in for itself.
+    private static let carriedID = UUID()
+
+    /// The split as letting go would make it, as Browser.pair makes it: the
+    /// carried page out of where it was, then on the side shown of the page
+    /// under the hand. Of a page alone, two halves, or two one above the
+    /// other.
+    private var made: TabSplit {
+        let target = preview.targetID
+        if let carried, !carried.contains(target),
+           let both = TabSplit.combine(split ?? TabSplit(tabs: [target]), carried, on: preview.side) {
+            return both
+        }
+        var pair = split ?? TabSplit(tabs: [target])
+        if let source = preview.sourceID, source != target, pair.contains(source), pair.tabs.count > 2 {
+            pair.remove(source)
+        } else if let source = preview.sourceID, source != target, pair.contains(source) {
+            pair = TabSplit(tabs: [target])
+        }
+        if pair.tabs.count < 2 {
+            let alone = [target]
+            let both = preview.side.before ? [Self.carriedID] + alone : alone + [Self.carriedID]
+            return TabSplit(tabs: both, axis: preview.side.across ? .horizontal : .vertical)
+        }
+        // Onto a split it isn't in: on the edge of the whole split.
+        if let split, let source = preview.sourceID, !split.contains(source) {
+            pair.insert(Self.carriedID, onWhole: preview.side)
+            return pair
+        }
+        pair.insert(Self.carriedID, beside: target, on: preview.side)
+        return pair
+    }
+
     var body: some View {
-        HStack(spacing: 2) {
-            half(title: preview.side == .left ? carried : target?.label ?? "Page", proposed: preview.side == .left)
-            half(title: preview.side == .right ? carried : target?.label ?? "Page", proposed: preview.side == .right)
+        let made = self.made
+        let label: (Tab.ID) -> String = { id in tabs.first { $0.id == id }?.label ?? "Page" }
+        GeometryReader { geo in
+            let laid = made.geometry(in: geo.size, gutter: 2)
+            ZStack(alignment: .topLeading) {
+                ForEach(Array(made.tabs.enumerated()), id: \.element) { index, id in
+                    let frame = index < laid.pages.count ? laid.pages[index] : .zero
+                    let proposed = id == Self.carriedID || (carried.map { $0.contains(id) && !$0.contains(preview.targetID) } ?? false)
+                    half(title: id == Self.carriedID ? carriedTitle : label(id), proposed: proposed)
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                }
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -179,18 +374,40 @@ private struct SplitDropPreview: View {
     }
 
     private func half(title: String, proposed: Bool) -> some View {
-        ZStack {
-            Rectangle().fill(proposed ? Palette.ink.opacity(0.06) : Palette.ground.opacity(0.42))
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(proposed ? Palette.ink.opacity(0.3) : Palette.ink.opacity(0.12), lineWidth: 1)
-                .padding(6)
-            Text(title.isEmpty ? "New Tab" : title)
-                .font(.system(size: 13, weight: proposed ? .medium : .regular))
-                .foregroundStyle(Palette.ink.opacity(proposed ? 0.78 : 0.48))
-                .lineLimit(1)
-                .padding(.horizontal, 20)
+        let name = Text(title.isEmpty ? "New Tab" : title)
+            .font(.system(size: 13, weight: proposed ? .semibold : .regular))
+            .lineLimit(1)
+        return ZStack {
+            if proposed {
+                // Where the carried tab goes: tinted and outlined, on any page.
+                SplitDropMark(emphasis: true) { name }
+                    .padding(6)
+            } else {
+                // The page that stays: veiled, so the carried one stands out.
+                Rectangle().fill(Palette.ground.opacity(0.55))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Palette.ink.opacity(0.14), lineWidth: 1)
+                    .padding(6)
+                name.foregroundStyle(Palette.ink.opacity(0.55))
+                    .padding(.horizontal, 20)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The tabs already open, on an empty page of a pair, until something is
+/// typed: watching the field itself, so the pane isn't drawn again per key.
+private struct OpenTabsUntilTyped: View {
+    @ObservedObject var typing: FieldState
+    let browser: Browser
+    let blank: Tab
+
+    var body: some View {
+        if typing.typed.isEmpty {
+            OpenTabs(browser: browser, blank: blank)
+                .transition(.opacity)
+        }
     }
 }
 
@@ -212,6 +429,14 @@ private struct OpenTabs: View {
             .map { $0 }
     }
 
+    /// The Home grid's height and a gap, when this side shows it (HomeGrid,
+    /// drawn only on the side you're on).
+    private var below: CGFloat {
+        guard browser.activeID == blank.id else { return 0 }
+        let grid = HomeGrid.height(browser)
+        return grid > 0 ? grid + 20 : 0
+    }
+
     var body: some View {
         let list = candidates
         GeometryReader { geo in
@@ -230,8 +455,9 @@ private struct OpenTabs: View {
                 .padding(.horizontal, 12)
                 .frame(width: min(Metrics.fieldWidth, max(0, geo.size.width - 28)), alignment: .leading)
                 .frame(maxWidth: .infinity)
-                // Under the field, which stands 60 points above the middle.
-                .offset(y: geo.size.height / 2 + 10)
+                // Under the field, which stands 60 points above the middle,
+                // and under the Home grid when it stands there (#1381).
+                .offset(y: geo.size.height / 2 + 10 + below)
             }
         }
     }

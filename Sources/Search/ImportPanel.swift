@@ -30,12 +30,16 @@ struct ImportPanel: View {
     @State private var wantsBookmarks = true
     @State private var wantsHistory = true
     @State private var wantsExtensions = false
+    /// A browser's open tabs and tab groups (see takeSession).
+    /// Off unless asked for.
+    @State private var wantsTabs = false
     /// What came from this browser before goes, and its bookmarks come
     /// fresh. Off unless asked for; passwords are never taken out.
     @State private var replaceBookmarks = false
-    /// Arc's spaces, their pinned tabs and its favourites (see takeArc).
+    /// Arc's or Zen's spaces, their pinned tabs, and Arc's favourites or
+    /// Zen's Essentials (see takeArc).
     @State private var wantsArc = true
-    /// How many spaces and pinned things Arc has, by browser and profile.
+    /// How many spaces and pinned things Arc or Zen has, by browser and profile.
     @State private var arcCounts: [String: (spaces: Int, pinned: Int)] = [:]
     /// Opened for the extensions: the first browser counted with some is
     /// picked, until you pick one yourself.
@@ -45,6 +49,14 @@ struct ImportPanel: View {
     /// Whether that import left any bookmarks behind, which is what the
     /// offer to show the bar is for.
     @State private var marksLanded = false
+    /// The steps for exporting from Safari, shown when asked.
+    @State private var safariSteps = false
+    /// Arc's spaces and pins came over in this import: Set Up Like Arc is
+    /// offered under what came, unless it already is (LikeArc).
+    @State private var arcLanded = false
+    /// What Set Up Like Arc turned on from here, for its line and Undo.
+    @State private var arcSaid: String?
+    @ObservedObject private var likeArc = LikeArc.shared
 
     struct Said: Hashable {
         let ok: Bool
@@ -69,7 +81,7 @@ struct ImportPanel: View {
                 Card {
                     ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
                         if index > 0 { Rule() }
-                        Row(name: source.name, detail: detail(of: source), chosen: pick == source) {
+                        Row(name: source.name, detail: detail(of: source), can: source.canBringLine, chosen: pick == source) {
                             guard !bringing else { return }
                             pick = source
                             replaceBookmarks = false
@@ -116,6 +128,10 @@ struct ImportPanel: View {
                     }
                     .transition(.opacity)
                 }
+                if brought != nil, arcLanded, arcSaid != nil || !browser.prefs.looksLikeArc {
+                    arcOffer
+                        .transition(.opacity)
+                }
                 HStack(spacing: 8) {
                     if brought != nil {
                         Pill("Show bookmarks") { browser.lead(to: InternalPage(.bookmarks)) }
@@ -132,11 +148,16 @@ struct ImportPanel: View {
                     } else if let source = pick {
                         Pill(bringing ? "Bringing…" : "Bring them in", filled: true) { bring(from: source) }
                             .disabled(bringing || !(wantsPasswords || wantsBookmarks || wantsHistory || (wantsExtensions && !fresh(source).isEmpty)
-                                                     || (wantsArc && arcCounts[key(source, profile(of: source))] != nil)))
+                                                     || (wantsArc && arcCounts[key(source, profile(of: source))] != nil)
+                                                     || (wantsTabs && bringsTabs(source))))
                         if bringing { Ring(size: 10) }
                     }
                     Spacer(minLength: 8)
                     Pill("File…") { browser.importFile() }
+                        .disabled(bringing)
+                    // A bookmarks file in place of the bookmarks here, not
+                    // added to them (Browser.importFile).
+                    Pill("Replace Bookmarks…") { browser.importFile(replacing: true) }
                         .disabled(bringing)
                 }
             }
@@ -171,12 +192,45 @@ struct ImportPanel: View {
     /// rows are on: with them on, the pages Arc keeps loose become rows under
     /// the pins and the ones it filed stay tabs in a group of that folder's
     /// name, so that neither the keeping nor the folder is lost.
-    private func arcDetail(_ arc: (spaces: Int, pinned: Int)) -> String {
+    private func arcDetail(_ arc: (spaces: Int, pinned: Int), _ source: ImportSource) -> String {
         let spaces = arc.spaces == 1 ? "1 space" : "\(arc.spaces) spaces"
-        let head = "\(spaces), \(arc.pinned) pinned — each a space here, the favourites as pins"
+        let favourites = source.name == "Zen" ? "Essentials" : "favourites"
+        // Counted only once its key is handed over, on Bring them in.
+        let head = source.sidebarAsksKey
+            ? "Its spaces, pinned tabs and folders, read with \(source.name)'s key when you bring them in — each a space here, the \(favourites) as pins"
+            : "\(spaces), \(arc.pinned) pinned — each a space here, the \(favourites) as pins"
+        if browser.prefs.listsPins && browser.prefs.pinFolders {
+            return head + ", its pinned pages as rows under them, in its folders as folders of rows"
+        }
         return browser.prefs.listsPins
             ? head + ", its pinned pages as rows under them, and the ones it filed in a folder as tabs in a group of that name"
             : head + ", its pinned tabs asleep in it"
+    }
+
+    /// Whether Arc's own spaces are coming over: they hold its tabs, which
+    /// its session file holds again, so its open tabs then stay behind.
+    /// Zen's open tabs leave its pins out, so both can come.
+    private func takesArc(_ source: ImportSource) -> Bool {
+        wantsArc && source.sessionRepeatsSpaces && arcCounts[key(source, profile(of: source))] != nil
+    }
+
+    /// Whether the open tabs switch, on, would bring anything.
+    private func bringsTabs(_ source: ImportSource) -> Bool {
+        (previews[key(source, profile(of: source))]?.session.tabs ?? 0) > 0 && !takesArc(source)
+    }
+
+    /// What the open tabs side of the import will do.
+    private func tabsDetail(_ preview: ImportSource.Preview?, _ source: ImportSource) -> String {
+        guard let session = preview?.session, session.tabs > 0 else { return "None open in \(source.name)" }
+        if takesArc(source) { return "They come with Arc's spaces; turn those off to bring its open tabs instead" }
+        func count(_ n: Int, _ one: String) -> String { n == 1 ? "1 \(one)" : "\(n.formatted()) \(one)s" }
+        let tabs = session.found > session.tabs
+            ? "The first \(session.tabs.formatted()) of \(session.found.formatted()) tabs" : count(session.tabs, "tab")
+        let groups = session.groups.isEmpty ? "" : " in \(count(session.groups.count, "group"))"
+        if case .mozilla(let mozilla) = source, mozilla.keepsSpaces {
+            return "\(tabs)\(groups) — asleep, each in the space of its Zen space's name or else this one; its pinned tabs come with its spaces"
+        }
+        return "\(tabs)\(groups) — asleep at the end of this space, pinned tabs as pins"
     }
 
     /// Safari, and browsers on this Mac with nothing where their data should
@@ -186,9 +240,16 @@ struct ImportPanel: View {
         if ImportSource.safari || !unreadable.isEmpty || folderError != nil {
             VStack(alignment: .leading, spacing: 4) {
                 if ImportSource.safari {
-                    Text("Safari — macOS keeps its data from other apps: in Safari, File › Export Browsing Data, then bring the file in below.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Palette.faint)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Safari — macOS keeps its files from other apps, so it comes over from a file it exports.")
+                        Spacer(minLength: 4)
+                        Pill(safariSteps ? "Hide" : "How") { withAnimation(Motion.settle) { safariSteps.toggle() } }
+                    }
+                    if safariSteps {
+                        Text("In Safari, choose File › Export Browsing Data to File…, keep Bookmarks, History and Passwords, and save. Then press File… below and choose the ZIP it made.")
+                            .foregroundStyle(Palette.muted)
+                            .transition(.opacity)
+                    }
                 }
                 ForEach(unreadable.indices, id: \.self) { index in
                     let missing = unreadable[index]
@@ -284,7 +345,8 @@ struct ImportPanel: View {
                 Rule()
             }
             // A kind the browser has none of is said so, and can't be picked.
-            Line("Passwords", !source.importsPasswords ? "Not supported for \(source.name)" : preview?.passwords == 0 ? "None in \(source.name)" : source.asksForKey
+            Line("Passwords", !source.importsPasswords ? (!source.passwordsInPasswordsApp ? "Not supported for \(source.name)"
+                                                          : "\(source.name) keeps them in the Passwords app: export them from there and bring in the CSV file") : preview?.passwords == 0 ? "None in \(source.name)" : source.asksForKey
                  ? "macOS asks once for \(source.name)'s keychain key"
                  : "Read from \(source.name)'s own files, unless it has a primary password") {
                 option($wantsPasswords, none: !source.importsPasswords || preview?.passwords == 0)
@@ -309,13 +371,21 @@ struct ImportPanel: View {
             Line("History", preview?.places == 0 ? "None in \(source.name)" : "The last \((preview.map { $0.places } ?? 3000).formatted()) places") {
                 option($wantsHistory, none: preview?.places == 0)
             }
-            // Arc's own: its spaces, what is pinned in them, its favourites.
+            // Its open tabs and tab groups, asleep at the end of this space.
+            if source.readsOpenTabs {
+                Rule()
+                Line("Open tabs & tab groups", tabsDetail(preview, source)) {
+                    option($wantsTabs, none: !bringsTabs(source))
+                }
+            }
+            // Arc's own, or Zen's: its spaces, what is pinned in them, its
+            // favourites or Essentials.
             if let arc = arcCounts[key(source, profile(of: source))], arc.spaces + arc.pinned > 0 {
                 Rule()
-                Line("Spaces and pinned tabs", arcDetail(arc)) {
+                Line("Spaces and pinned tabs", arcDetail(arc, source)) {
                     Switch(on: $wantsArc)
                 }
-                // Arc's pinned pages only keep their shape as pinned rows, and
+                // Pinned pages only keep their shape as pinned rows, and
                 // those are off until asked for. This is the moment someone
                 // would ask, so the sheet offers the switch here, once, rather
                 // than bringing them in as tabs and leaving the setting to be
@@ -323,10 +393,21 @@ struct ImportPanel: View {
                 if wantsArc, arc.pinned > 0, !browser.prefs.listsPins {
                     Rule()
                     Line("Keep them as pinned rows",
-                         "As in Arc: each pinned page a row with its name, under your pins. Turned on, it stays in Settings › Spaces & Pins › Pinned rows"
+                         "As in \(source.name): each pinned page a row with its name, under your pins. Turned on, it stays in Settings › Spaces & Pins › Pinned rows"
                          + (browser.prefs.sidebar ? "" : "; rows show with the tabs down the side")) {
                         Pill("Turn on pinned rows") {
                             withAnimation(Motion.glide) { browser.prefs.listsPins = true }
+                        }
+                    }
+                }
+                // Its folders, as folders of rows rather than tab groups:
+                // offered here, the moment they would be wanted, as the rows are.
+                if wantsArc, arc.pinned > 0, browser.prefs.listsPins, !browser.prefs.pinFolders {
+                    Rule()
+                    Line("Keep its folders as folders",
+                         "As in \(source.name): each folder of pinned pages a folder of rows, nested as it was, rather than a tab group. Turned on, it stays in Settings › Spaces & Pins › Folders in pinned rows") {
+                        Pill("Turn on folders") {
+                            withAnimation(Motion.glide) { browser.prefs.pinFolders = true }
                         }
                     }
                 }
@@ -362,7 +443,8 @@ struct ImportPanel: View {
         for (n, one) in [(preview.bookmarks, "bookmark"), (preview.places, "place"), (preview.passwords, "password")] where n > 0 {
             parts.append(count(n, one))
         }
-        if let arc = arcCounts[key(source, profile(of: source))], arc.spaces > 0 {
+        if preview.session.found > 0 { parts.append(count(preview.session.found, "open tab")) }
+        if let arc = arcCounts[key(source, profile(of: source))], arc.spaces > 0, !source.sidebarAsksKey {
             parts.append(count(arc.spaces, "space"))
         }
         if let record = ImportRecords.of(source.name) {
@@ -442,6 +524,8 @@ struct ImportPanel: View {
     private func bring(from source: ImportSource) {
         // This import's own answer, not the one before it in the same sheet.
         marksLanded = false
+        arcLanded = false
+        arcSaid = nil
         let profile = profile(of: source)
         let extensions = wantsExtensions ? fresh(source) : []
         // A kind it has none of isn't read at all: no keychain question for
@@ -502,12 +586,41 @@ struct ImportPanel: View {
             Task { for id in extensions { await Extensions.shared.install(id: id) } }
             said[3] = Said(ok: true, text: extensions.count == 1 ? "1 extension to confirm" : "\(extensions.count) extensions to confirm")
         }
-        if wantsArc, arcCounts[key(source, profile)] != nil, let sidebar = source.arcSidebar(profile: profile) {
+        func land(_ sidebar: ArcSidebar) {
             let (spaces, pins, tabs) = browser.takeArc(sidebar, from: source, profile: profile)
             ImportRecords.note(source.name, spaces: spaces, pinned: pins + tabs)
+            arcLanded = source.sessionRepeatsSpaces
             func count(_ n: Int, _ one: String) -> String { n == 1 ? "1 \(one)" : "\(n.formatted()) \(one)s" }
-            said[4] = Said(ok: true, text: spaces + pins + tabs == 0 ? "Arc's spaces and pins were all here already"
+            said[4] = Said(ok: true, text: spaces + pins + tabs == 0 ? "\(source.name)'s spaces and pins were all here already"
                            : "\(count(spaces, "new space")), \(count(pins, "pin")), \(count(tabs, "pinned tab"))")
+        }
+        if wantsArc, arcCounts[key(source, profile)] != nil {
+            if source.sidebarAsksKey {
+                // Dia's spaces are behind its key: read off the main thread,
+                // where macOS asks for it (once, with the passwords).
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let sidebar = source.arcSidebar(profile: profile)
+                    DispatchQueue.main.async {
+                        if let sidebar { land(sidebar) } else {
+                            said[4] = Said(ok: false, text: "\(source.name)'s spaces couldn't be read — allow macOS to hand over its key and try again")
+                        }
+                        group.leave()
+                    }
+                }
+            } else if let sidebar = source.arcSidebar(profile: profile) {
+                land(sidebar)
+            }
+        }
+        // From what was read when the sheet counted, not read again here.
+        if wantsTabs, bringsTabs(source), let session = preview?.session {
+            let got = browser.takeSession(session, from: source, profile: profile)
+            func count(_ n: Int, _ one: String) -> String { n == 1 ? "1 \(one)" : "\(n.formatted()) \(one)s" }
+            var parts = [count(got.tabs, "open tab")]
+            if got.groups > 0 { parts.append(count(got.groups, "new group")) }
+            if got.pins > 0 { parts.append(count(got.pins, "pin")) }
+            said[5] = Said(ok: true, text: got.tabs + got.pins == 0 ? "\(source.name)'s open tabs were all here already"
+                           : parts.joined(separator: ", "))
         }
         group.notify(queue: .main) {
             bringing = false
@@ -515,10 +628,34 @@ struct ImportPanel: View {
         }
     }
 
+    /// Set Up Like Arc, right after Arc's spaces came: one button, and once
+    /// pressed, what it turned on with Undo.
+    private var arcOffer: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(arcSaid ?? "Tabs on the left, pinned rows, and Arc's habits too?")
+                .font(.system(size: 12.5))
+                .foregroundStyle(arcSaid == nil ? Palette.muted : Palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if arcSaid != nil, likeArc.undoable(browser.prefs) {
+                Pill("Undo") {
+                    withAnimation(Motion.glide) { likeArc.undo(browser.prefs) }
+                    arcSaid = nil
+                }
+            } else if arcSaid == nil {
+                Pill("Set Up Like Arc", filled: true) {
+                    arcSaid = LikeArc.said(withAnimation(Motion.glide) { likeArc.setUp(browser.prefs) })
+                }
+            }
+        }
+    }
+
     /// One browser to choose, and what it holds.
     private struct Row: View {
         let name: String
         let detail: String
+        /// What can come from it at all (ImportSource.canBringLine).
+        let can: String
         let chosen: Bool
         let pick: () -> Void
         @State private var hovering = false
@@ -531,6 +668,7 @@ struct ImportPanel: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).font(.system(size: 13)).foregroundStyle(Palette.ink)
                     Text(detail).font(.system(size: 11.5)).foregroundStyle(Palette.muted).monospacedDigit()
+                    Text(can).font(.system(size: 11)).foregroundStyle(Palette.faint)
                 }
                 Spacer(minLength: 0)
             }

@@ -15,6 +15,11 @@ import WebKit
 // were doing: the one on screen, pinned tabs (those are put down by hand,
 // with ⌘W), a tab playing sound, on a call, sending a download, holding its
 // video out in the little window, or holding something typed and not sent.
+// Put to Sleep by hand on a tab holding something typed asks first, and
+// sleeps it on yes (idea 1654). Pages that save by themselves, Google Docs,
+// Sheets and Slides, sleep with the rest despite what is typed in them when
+// Settings › Tabs › Sleep pages that save by themselves is on (off unless
+// chosen). A short list named here, not a guess at which pages autosave.
 // A pin stays awake only in the space on screen: in a space you aren't in it
 // sleeps after the same wait as the tabs beside it, unless its site may send
 // notifications, which a page asleep couldn't (#569). Five spaces of five
@@ -27,8 +32,18 @@ import WebKit
 // Half an hour is Normal. Settings › Tabs › How soon tabs sleep makes it
 // two hours (Later) or ten minutes (Sooner).
 //
+// In Low Power Mode, with Settings › General › Save power in Low Power Mode
+// turned on, the wait is never longer than Sooner's ten minutes: a page asleep
+// runs no timers and wakes no processor. A Mac that is only hot keeps the pace
+// chosen. The look reads the wait each time, so it follows the switch at once.
+//
 // When macOS says memory is short, the wait shrinks, whatever was chosen: to
 // five minutes on a warning, to nothing when it is critical.
+//
+// A page that played sound and was paused, a track on SoundCloud or a
+// podcast, waits at least Later's two hours from when it was last heard
+// (#1906): woken, its page starts again and the player is back at the start
+// of the track. Memory running short doesn't wait for it.
 
 /// How soon tabs sleep, as chosen in Settings. Three levels rather than
 /// numbers: what someone decides is how much a waking tab bothers them, not
@@ -74,10 +89,13 @@ enum SleepPace: String, CaseIterable, Identifiable {
 
 extension Browser {
     /// How long a tab has to go without being looked at: the chosen pace's
-    /// wait, or `sleep.after` in seconds — for the bench and the measurements.
+    /// wait, no longer than Sooner's in Low Power Mode when the switch for it
+    /// is on, or `sleep.after` in seconds, for the bench and the measurements.
     static var sleepAfter: TimeInterval {
         let set = Store.settings.double(forKey: "sleep.after")
-        return set > 0 ? set : SleepPace.chosen.wait
+        if set > 0 { return set }
+        let wait = SleepPace.chosen.wait
+        return Motion.savingPower ? min(wait, SleepPace.sooner.wait) : wait
     }
 
     /// Started once, at launch. The same look closes the tabs left alone
@@ -113,9 +131,65 @@ extension Browser {
         let now = Date()
         // The rows of the other spaces too: parked is not the same as used.
         let idle = (tabs + parkedTabs)
-            .filter { now.timeIntervalSince($0.touched) >= wait && awake(because: $0) == nil }
+            .filter { leftLongEnough($0, wait, pressed: given != nil, now: now) && awake(because: $0) == nil }
             .sorted { $0.touched < $1.touched }
-        for tab in idle { self.sleep(tab) }
+        // One after another, not all at once: each is pictured at the screen's
+        // pixels first, and under memory pressure every idle tab pictured
+        // together asked for most memory in the very moment there was least.
+        // A page that never answers holds up the rest for a moment at most.
+        var rest = idle[...]
+        func next() {
+            guard let tab = rest.popFirst() else { return }
+            // Looked at since the list was made, while the ones before it
+            // slept: not idle any more.
+            guard leftLongEnough(tab, wait, pressed: given != nil, now: Date()) else { return next() }
+            var moved = false
+            let onward = {
+                guard !moved else { return }
+                moved = true
+                next()
+            }
+            sleep(tab) { _ in onward() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { onward() }
+        }
+        next()
+    }
+
+    /// Whether a tab has been left long enough to sleep: `wait` since it
+    /// was last looked at, and, for a page whose sound played this visit,
+    /// at least Later's wait since it was last heard, so a track paused
+    /// mid-way is still where it was when you come back (#1906). Under
+    /// memory pressure (`pressed`) the look alone counts.
+    func leftLongEnough(_ tab: Tab, _ wait: TimeInterval, pressed: Bool = false, now: Date = Date()) -> Bool {
+        guard now.timeIntervalSince(tab.touched) >= wait else { return false }
+        guard !pressed, let heard = tab.lastHeard else { return true }
+        return now.timeIntervalSince(heard) >= max(wait, SleepPace.later.wait)
+    }
+
+    /// The last window closed with the app running (Browsers.closing):
+    /// the sound its tabs play stops, as closing the window stops it in
+    /// Safari and Chrome, and those tabs can then sleep with the others
+    /// (#1825). A video floated out of the window or in Picture in Picture
+    /// is still on screen and plays on; a call or a screen recording goes
+    /// on too. The tabs it paused, for the bench and the tests.
+    @discardableResult
+    func hushShut() -> [Tab] {
+        guard shut else { return [] }
+        let hushed = (tabs + parkedTabs).filter(hushesOnShut)
+        // An empty handler, not nil: see Tab.discard (#1031).
+        for tab in hushed { tab.built?.pauseAllMediaPlayback {} }
+        return hushed
+    }
+
+    /// Whether closing the last window stops this tab's sound (hushShut).
+    func hushesOnShut(_ tab: Tab) -> Bool {
+        guard tab.noisy else { return false }
+        if tab.floating || tab.inPictureInPicture || floating == tab.id || pictured == tab.id { return false }
+        if let web = tab.built {
+            if web.cameraCaptureState != .none || web.microphoneCaptureState != .none { return false }
+            if #available(macOS 15.4, *), ExtensionCapture.screen(web) { return false }
+        }
+        return true
     }
 
     /// The last window closed with the app running (Browsers.closing):
@@ -145,10 +219,20 @@ extension Browser {
 
     /// Why a tab has to stay awake — nil when nothing keeps it. The clock is
     /// the caller's business; this is everything else.
-    func awake(because tab: Tab) -> String? {
+    /// `onScreen` false asks for every other reason: what keeps the tab in
+    /// front awake once it is left (see sleepFront). `byHand`, for Put to
+    /// Sleep: a pin in the space on screen goes to sleep too (#1900), in its
+    /// place in the row, as a pin in another space does; the clock still
+    /// leaves it alone.
+    func awake(because tab: Tab, onScreen: Bool = true, byHand: Bool = false) -> String? {
         // With the last window closed (`shut`) nothing is on screen.
-        if !shut, visibleTabIDs.contains(tab.id) { return "on screen" }
-        if tab.pin != nil, let kept = pinKept(tab) { return kept }
+        if onScreen, !shut, visibleTabIDs.contains(tab.id) { return "on screen" }
+        if tab.pin != nil, let kept = pinKept(tab) {
+            // By hand, a pin on screen's space goes as one elsewhere would:
+            // only a site that may notify keeps it.
+            if !(byHand && kept == "pinned") { return kept }
+            if mayNotify(tab) { return "pinned, and its site may send notifications" }
+        }
         if tab.isTerminal { return "a live shell" }
         if tab.bench { return "a bench tab" }
         if tab.isBlank { return "blank" }
@@ -192,9 +276,10 @@ extension Browser {
     /// What the page is in the middle of that letting it go would cut off:
     /// the part of staying awake that closing a tab asks too (Closing.swift).
     func busy(_ tab: Tab) -> String? {
+        if DevToolsPackages.busy(tab) { return "a developer tool is open" }
         if keepsAwake(tab) { return "kept awake for this site" }
         if tab.noisy { return "playing sound" }
-        if tab.floating || floating == tab.id || pictured == tab.id { return "its video is out" }
+        if tab.floating || tab.inPictureInPicture || floating == tab.id || pictured == tab.id { return "its video is out" }
         if let web = tab.built {
             if web.cameraCaptureState != .none || web.microphoneCaptureState != .none { return "on a call" }
             if #available(macOS 15.4, *), ExtensionCapture.screen(web) { return "recording the screen" }
@@ -214,33 +299,411 @@ extension Browser {
         return nil
     }
 
-    /// Asks the page whether it holds anything typed, pictures it, then lets
-    /// it go — looking again at each step, since each takes a moment and you
-    /// may have gone back to the tab in the meantime.
-    func sleep(_ tab: Tab, done: ((String) -> Void)? = nil) {
-        if let reason = awake(because: tab) {
-            done?(reason)
+    /// Tabs › Put Tab to Sleep, and a key of your own for it (#1729, #1790):
+    /// the right-click menu's Put to Sleep, for the tab in front, which
+    /// `sleep` leaves alone as on screen. It is left first, for the tab
+    /// looked at before, as closing a pin leaves it, then let go. Whatever
+    /// else keeps it awake (sound, a call, something typed, a pin whose
+    /// site may notify) is said, and the tab stays in front. Not in Split
+    /// View, where leaving one page takes its pair off screen too.
+    func sleepFront() {
+        guard let tab = active, tab.isWeb, activeSplit == nil else { return }
+        if let reason = awake(because: tab, onScreen: false, byHand: true) {
+            announce("Stays awake: \(reason)")
             return
         }
         tab.unsaved { [weak self, weak tab] typed in
-            guard let self, let tab else { return }
-            if typed {
-                done?("holding something typed")
+            guard let self, let tab, self.active === tab else { return }
+            let go = { [weak self, weak tab] in
+                guard let self, let tab, self.active === tab else { return }
+                self.leave(tab)
+                self.sleep(tab, byHand: true, typedOK: true) { outcome in
+                    if outcome != "asleep" { self.announce("Stays awake: \(outcome)") }
+                }
+            }
+            // Asked for by name: something typed asks first rather than
+            // refusing (idea 1654), and the tab stays in front on Cancel.
+            if typed, !self.savesByItself(tab) { Browser.askSleepTyped(then: go) } else { go() }
+        }
+    }
+
+    /// The tab's right-click Put to Sleep: as `sleep` by hand, and a page
+    /// holding something typed asks first rather than staying awake
+    /// (idea 1654). `done` gets what `sleep` said, "cancelled" on Cancel.
+    func sleepByHand(_ tab: Tab, done: ((String) -> Void)? = nil) {
+        sleep(tab, byHand: true) { [weak self, weak tab] outcome in
+            guard outcome == Browser.typedReason, let self, let tab else {
+                if outcome != "asleep" { self?.announce("Stays awake: \(outcome)") }
+                done?(outcome)
                 return
             }
-            if let reason = self.awake(because: tab) {
+            Browser.askSleepTyped(then: {
+                self.sleep(tab, byHand: true, typedOK: true) { outcome in
+                    if outcome != "asleep" { self.announce("Stays awake: \(outcome)") }
+                    done?(outcome)
+                }
+            }, cancelled: { done?("cancelled") })
+        }
+    }
+
+    /// A click on a picked tab takes the selection, like the tab's menu.
+    func sleepFromClick(_ tab: Tab) {
+        guard isPickedAmongOthers(tab) else {
+            if !tab.asleep { sleepByHand(tab) }
+            return
+        }
+        var announced = false
+        for each in pickedTabs {
+            sleep(each, byHand: true) { [weak self] outcome in
+                guard !announced, outcome != "asleep", outcome != "already asleep" else { return }
+                announced = true
+                self?.announce("Stays awake: \(outcome)")
+            }
+        }
+    }
+
+    /// What `sleep` says of a page holding something typed.
+    static let typedReason = "holding something typed"
+
+    /// The question Put to Sleep asks of a page holding something typed,
+    /// as a sheet on the window in front.
+    static func askSleepTyped(then: @escaping () -> Void, cancelled: (() -> Void)? = nil) {
+        Ask.sure("Put Tab to Sleep?",
+                 detail: "This page may have text that isn\u{2019}t saved yet. Put it to sleep anyway?",
+                 confirm: "Put to Sleep", then: then, cancelled: cancelled)
+    }
+
+    /// Pages that save what is typed in them by themselves, as you type:
+    /// Google Docs, Sheets and Slides, all on docs.google.com, under
+    /// /document, /spreadsheets and /presentation, after any /a/<domain> or
+    /// /u/<n>. Not Forms, which keep nothing until sent. A list, on purpose.
+    nonisolated static func savesByItself(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.host()?.lowercased() == "docs.google.com" else { return false }
+        var parts = url.pathComponents.filter { $0 != "/" }[...]
+        while let first = parts.first, first == "a" || first == "u", parts.count >= 2 { parts = parts.dropFirst(2) }
+        return parts.first.map { ["document", "spreadsheets", "presentation"].contains($0) } ?? false
+    }
+
+    /// Whether something typed lets this tab sleep anyway: a page that saves
+    /// by itself, with Settings' switch for it on.
+    func savesByItself(_ tab: Tab) -> Bool {
+        prefs.sleepsSelfSaving && !tab.shy && Browser.savesByItself(tab.address)
+    }
+
+    /// Asks the page whether it holds anything typed, pictures it, then lets
+    /// it go — looking again at each step, since each takes a moment and you
+    /// may have gone back to the tab in the meantime.
+    /// `typedOK`: something typed doesn't keep it awake, as after Put to
+    /// Sleep asked and was answered yes. Nor does it on a page that saves by
+    /// itself with the switch for those on (`savesByItself`).
+    func sleep(_ tab: Tab, byHand: Bool = false, typedOK: Bool = false, done: ((String) -> Void)? = nil) {
+        if let reason = awake(because: tab, byHand: byHand) {
+            done?(reason)
+            return
+        }
+        let web = tab.built, document = tab.documentGeneration, touched = tab.touched
+        let keepsTyped = { [weak self] (tab: Tab) in !typedOK && self?.savesByItself(tab) != true }
+        tab.unsaved { [weak self, weak tab] typed in
+            guard let self, let tab else { done?("gone"); return }
+            if typed, keepsTyped(tab) {
+                done?(Browser.typedReason)
+                return
+            }
+            if let reason = self.awake(because: tab, byHand: byHand) {
                 done?(reason)
                 return
             }
             tab.snapshot { [weak self, weak tab] picture in
-                guard let self, let tab else { return }
-                if let reason = self.awake(because: tab) {
-                    done?(reason)
-                    return
+                guard let self, let tab else { done?("gone"); return }
+                if let reason = self.awake(because: tab, byHand: byHand) { done?(reason); return }
+                KeptSession.capture(tab) { storage in
+                  KeptPlace.capture(tab) { place in
+                    // A draft may have appeared while WebKit took the picture or read storage.
+                    tab.unsaved { typed in
+                        if tab.built !== web || tab.documentGeneration != document || tab.touched != touched {
+                            done?("page changed")
+                            return
+                        }
+                        if typed, keepsTyped(tab) { done?(Browser.typedReason); return }
+                        if let reason = self.awake(because: tab, byHand: byHand) { done?(reason); return }
+                        KeptSession.remember(storage, for: tab, in: self)
+                        KeptPlace.remember(place, for: tab, in: self)
+                        tab.sleep(picture: picture, showingConfirmation: byHand)
+                        done?("asleep")
+                    }
+                  }
                 }
-                tab.sleep(picture: picture)
-                done?("asleep")
             }
         }
+    }
+}
+
+// A sleeping tab's picture lives in a file, not in memory.
+//
+// A tab asleep keeps a picture of its page at the screen's pixels, to cover
+// the stage while the page is rebuilt and for the tab switcher: a JPEG of
+// 350 KB for a plain article and 2 MB for a page of photos. Held in memory,
+// 30 sleeping tabs added 36 MB to the app; the hundreds a week of use leaves
+// asleep added up to a good part of its footprint. A file in the temporary
+// folder costs the app none of it, and is read back only for the moment the
+// tab wakes or the switcher draws it. A private tab's stays in memory, so
+// nothing of one is written down; so does one whose file couldn't be written.
+// The file goes with the picture, and any left by a run that didn't end well
+// are cleared at the next launch.
+final class KeptPicture: @unchecked Sendable {
+    private let data: Data?
+    private let file: URL?
+
+    init(_ jpeg: Data, inMemory: Bool) {
+        if !inMemory, let written = KeptPicture.write(jpeg) {
+            file = written
+            data = nil
+        } else {
+            file = nil
+            data = jpeg
+        }
+    }
+
+    /// The picture, read from its file when it is in one.
+    var bytes: Data? { data ?? file.flatMap { try? Data(contentsOf: $0) } }
+
+    /// Whether it is in a file rather than in memory.
+    var isOnDisk: Bool { file != nil }
+
+    /// Where it is, for tests.
+    var path: String? { file?.path }
+
+    deinit {
+        if let file { try? FileManager.default.removeItem(at: file) }
+    }
+
+    /// One folder for the run, emptied the first time it is asked for: a
+    /// world of its own (a test run's) has a folder of its own.
+    private static let folder: URL? = {
+        let name = "com.officecommun.search.sleeping" + (Store.world.map { "." + $0 } ?? "")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        try? FileManager.default.removeItem(at: folder)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return folder
+        } catch {
+            return nil
+        }
+    }()
+
+    private static func write(_ jpeg: Data) -> URL? {
+        guard let folder else { return nil }
+        let file = folder.appendingPathComponent(UUID().uuidString + ".jpg")
+        do {
+            try jpeg.write(to: file)
+            return file
+        } catch {
+            return nil
+        }
+    }
+}
+
+// A tab keeps its sessionStorage through sleep.
+//
+// A sleeping tab's history and scroll come back with its view
+// (`interactionState`), but the view made to wake it starts a new browsing
+// session, and sessionStorage goes with the old one. Some sites keep a draft,
+// a form half filled or a step of a checkout only there, so waking lost it.
+// WebKit has no way to hand sessionStorage from one view to the next (nothing
+// on WKWebView or its data store), so the page's own is read as it falls
+// asleep and written back as it wakes, before any of its scripts run.
+//
+// The page itself only: frames inside it lose theirs, as before. Not for a
+// private tab, so nothing of one is held after its view goes. Not past
+// `cap`: sleep is there to give memory back. Held in memory only, never in
+// the session file, and only until the woken page commits; a later page in
+// the same tab never gets it, so nothing the page cleared since comes back.
+// Read and written in Search's world, where a page can't stand in for the
+// functions used, and storage is the same in every world.
+@MainActor
+enum KeptSession {
+    /// What each sleeping tab's page had: `[origin, [[key, value], …]]` as JSON.
+    private static var kept: [UUID: String] = [:]
+
+    /// Past this, a page's storage isn't kept: about half a megabyte.
+    static let cap = 512 * 1024
+
+    private static let read = """
+        (() => {
+          try {
+            const s = sessionStorage;
+            if (!s.length) return null;
+            const items = [];
+            for (let i = 0; i < s.length; i++) { const k = s.key(i); items.push([k, s.getItem(k)]); }
+            return JSON.stringify([location.origin, items]);
+          } catch (e) { return null; }
+        })()
+        """
+
+    /// Read the current page before its view goes. A page that doesn't answer keeps nothing.
+    static func capture(_ tab: Tab, then: @escaping (String?) -> Void) {
+        guard !tab.shy, let web = tab.built else { return then(nil) }
+        web.evaluateJavaScript(read, in: nil, in: Web.world) { result in
+            let json = (try? result.get()) as? String
+            then(json.flatMap { $0.utf8.count <= cap ? $0 : nil })
+        }
+    }
+
+    /// Publish the captured state only if the tab actually goes to sleep.
+    static func remember(_ storage: String?, for tab: Tab, in browser: Browser) {
+        let open = Set((browser.tabs + browser.parkedTabs).map(\.id))
+        kept = kept.filter { open.contains($0.key) }
+        kept[tab.id] = storage
+    }
+
+    /// For the woken tab's next document (Tab.arm), ahead of its scripts:
+    /// only for the same origin, and only into a session that's still empty.
+    static func script(for tab: Tab) -> String? {
+        guard let json = kept[tab.id] else { return nil }
+        return """
+            (() => {
+              try {
+                const [origin, items] = \(json);
+                if (location.origin !== origin || sessionStorage.length) return;
+                for (const [k, v] of items) sessionStorage.setItem(k, v);
+              } catch (e) {}
+            })();
+            """
+    }
+
+    /// The woken page committed (Tab.didCommit): its copy goes, and the
+    /// answer says the tab should arm again without it. A blank page on the
+    /// way there doesn't count.
+    static func committed(_ tab: Tab) -> Bool {
+        guard kept[tab.id] != nil, let url = tab.built?.url, url.absoluteString != "about:blank" else { return false }
+        kept[tab.id] = nil
+        return true
+    }
+}
+
+// A tab wakes where it was in a page that scrolls inside itself (idea 1149).
+//
+// The view made to wake a tab brings back the window's scroll with its
+// history (`interactionState`), and nothing else. Google Docs, Sheets, Notion
+// and most web apps keep the window still and scroll one big element of their
+// own (Docs' .kix-appview-editor), so a long document woke at its top.
+//
+// So, as the page falls asleep, the largest element scrolled inside it leaves
+// where it was and how to find it again: its id, or its place under the
+// nearest ancestor that has one, and its tag and classes. The woken page looks
+// for it from its start, for a few seconds, since an app draws it late, and
+// puts it back there once it is tall enough. Only on the same address; never
+// once the person has scrolled, clicked or typed; never once the page has
+// moved the element itself; and only for the woken document, not a later one
+// in the tab (dropped as it commits, like KeptSession). Held in memory only.
+@MainActor
+enum KeptPlace {
+    /// Each sleeping tab's `[address, path, classes, top, left]` as JSON.
+    private static var kept: [UUID: String] = [:]
+
+    private static let read = """
+        (() => {
+          try {
+            const view = innerWidth * innerHeight;
+            let best = null, area = 0;
+            const walk = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+            for (let el = walk.currentNode, n = 0; el && n < 60000; el = walk.nextNode(), n++) {
+              if (el === document.body || el === document.documentElement) continue;
+              if (!(el.scrollTop > 0 || el.scrollLeft > 0)) continue;
+              const a = el.clientWidth * el.clientHeight;
+              if (a > area) { best = el; area = a; }
+            }
+            // Not a menu or a list off to the side: a quarter of the page at least.
+            if (!best || area < view / 4) return null;
+            const step = (el) => {
+              let i = 1;
+              for (let s = el.previousElementSibling; s; s = s.previousElementSibling) if (s.tagName === el.tagName) i++;
+              return el.tagName.toLowerCase() + ':nth-of-type(' + i + ')';
+            };
+            const parts = [];
+            let el = best;
+            for (; el && el !== document.documentElement; el = el.parentElement) {
+              if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+                parts.unshift('#' + CSS.escape(el.id));
+                break;
+              }
+              parts.unshift(step(el));
+            }
+            if (!el || el === document.documentElement) parts.unshift('html');
+            const classes = [...best.classList].map((c) => '.' + CSS.escape(c)).join('');
+            const like = classes ? best.tagName.toLowerCase() + classes : '';
+            return JSON.stringify([location.href, parts.join(' > '), like, best.scrollTop, best.scrollLeft]);
+          } catch (e) { return null; }
+        })()
+        """
+
+    /// Read the page before its view goes. A page that doesn't answer keeps nothing.
+    static func capture(_ tab: Tab, then: @escaping (String?) -> Void) {
+        guard let web = tab.built else { return then(nil) }
+        web.evaluateJavaScript(read, in: nil, in: Web.world) { result in
+            let json = (try? result.get()) as? String
+            then(json.flatMap { $0.utf8.count <= 16 * 1024 ? $0 : nil })
+        }
+    }
+
+    static func remember(_ place: String?, for tab: Tab, in browser: Browser) {
+        let open = Set((browser.tabs + browser.parkedTabs).map(\.id))
+        kept = kept.filter { open.contains($0.key) }
+        kept[tab.id] = place
+    }
+
+    /// For the woken tab's next document (Tab.arm), from its start.
+    static func script(for tab: Tab) -> String? {
+        guard let json = kept[tab.id] else { return nil }
+        return """
+            (() => {
+              try {
+                const [href, path, like, top, left] = \(json);
+                if (location.href !== href) return;
+                let done = false, placed = null, timer = 0;
+                const kinds = ['wheel', 'keydown', 'mousedown', 'pointerdown', 'touchstart'];
+                const stop = () => {
+                  done = true; clearInterval(timer);
+                  for (const t of kinds) removeEventListener(t, person, true);
+                };
+                // The person's own, not one the page made up.
+                const person = (e) => { if (e.isTrusted) stop(); };
+                for (const t of kinds) addEventListener(t, person, true);
+                const find = () => {
+                  let el = null;
+                  try { el = document.querySelector(path); } catch (e) {}
+                  if (!el && like) { try { const all = document.querySelectorAll(like); if (all.length === 1) el = all[0]; } catch (e) {} }
+                  return el;
+                };
+                const end = Date.now() + 8000;
+                const look = () => {
+                  if (done) return;
+                  if (Date.now() > end) return stop();
+                  const el = find();
+                  if (!el) return;
+                  const now = [el.scrollTop, el.scrollLeft];
+                  // Moved by the page itself since: its place, not ours.
+                  if (placed ? (now[0] !== placed[0] || now[1] !== placed[1]) && (now[0] || now[1])
+                             : (now[0] || now[1])) return stop();
+                  if (el.scrollHeight - el.clientHeight < top || el.scrollWidth - el.clientWidth < left) return;
+                  el.scrollTop = top; el.scrollLeft = left;
+                  placed = [el.scrollTop, el.scrollLeft];
+                  // There, and stays there a moment: an app that lays out again may move it back to the top.
+                  if (placed[0] === top && placed[1] === left && !look.at) look.at = Date.now();
+                  if (look.at && Date.now() - look.at > 1500) stop();
+                };
+                timer = setInterval(look, 100);
+                addEventListener('DOMContentLoaded', look);
+              } catch (e) {}
+            })();
+            """
+    }
+
+    /// The woken page committed (Tab.didCommit): its copy goes, and the
+    /// answer says the tab should arm again without it.
+    static func committed(_ tab: Tab) -> Bool {
+        guard kept[tab.id] != nil, let url = tab.built?.url, url.absoluteString != "about:blank" else { return false }
+        kept[tab.id] = nil
+        return true
     }
 }

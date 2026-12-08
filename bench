@@ -15,7 +15,9 @@
     ./bench key ID TEXT                press keys on a tab as real key events — --test runs only
     ./bench textcheck ID [NAME]        test run: text replacement, smart quotes and dashes — the Mac's, the
                                        page's, Edit › Substitutions' ticks; NAME (quotes|dashes|replacement)
-                                       switches one, only in a copy under its own bundle id
+                                       switches one (autocorrect: Correct Spelling Automatically,
+                                       predictions: Show Inline Predictions),
+                                       only in a copy under its own bundle id
     ./bench press CODE CHARS [MODS…]   press a key on the whole app (cmd shift ctrl opt, repeat) — --test runs only
     ./bench tap ID SELECTOR [MODS…]    a real mouse click on an element (or text=Words), shift/cmd/opt held — --test runs only
     ./bench text ID                    the page's text
@@ -42,6 +44,7 @@
     ./bench ext-menu PATH              the puzzle button's list, drawn to a PNG
     ./bench ext-shot ID PATH           a picture of its popup while it is open
     ./bench ext-answer yes|no|ask      test run: answer extensions' questions without asking; lists what was asked
+    ./bench ext-check [AGE] [BASE]     test run: the store update check if due (AGE s back in time; BASE asks elsewhere)
     ./bench ext-enable ID on|off       switch an extension on or off
     ./bench ext-private ID on|off      test run: allow one extension in private tabs
     ./bench capture                    extensions' screen recording: ids given, what records, who may, last request
@@ -50,6 +53,9 @@
     ./bench ext-remove ID
     ./bench strip PATH [WIDTH]         the row of tabs across the top, drawn off screen to a PNG
     ./bench column PATH [HEIGHT]       the column of tabs, drawn off screen to a PNG
+    ./bench devtools [install|remove|pick|load ID | open ITEM | close]
+                                       test run: developer tools packages from the run's feed → offered,
+                                       installed, loaded, open on the tab in front, and why one failed
     ./bench consent [grant|revoke]     test run: the mark Settings' bench switch leaves in the keychain, in this
                                        world's own account — whether it is there, before and after
     ./bench fold PATH [WIDTH]          test run: the folded strip or column out over the page (ui folded on,
@@ -67,6 +73,13 @@
                                        and whether a drag from there would move the window;
                                        double: test run, a double-click there (start the probe hidden)
     ./bench place ID INDEX             put a tab at another place in the row
+    ./bench pinfolder [on|off|drawn|pin ID|new NAME [ID] [in FOLDER]|move ID FOLDER|none [before|after ID2]|live URL|refresh NAME
+                      |fold NAME|open NAME|rename NAME TO|nest NAME PARENT|none|delete NAME]
+                                       test run: folders in pinned rows — the setting (on: rows too), a tab pinned
+                                       as a row, a folder (holding a pin, or inside one), a pin moved, folded,
+                                       renamed, nested, deleted; each answers the lines drawn (kind, depth, title,
+                                       folded), the folders and the saved order; drawn: the column drawn off
+                                       screen and its lines read back
     ./bench group [ID new [NAME] | ID NAME | ID none | fold NAME | close NAME]
                                        test run: the tab groups; a tab into a new group, into one by name,
                                        or out of its group; a group folded or opened, or closed with its tabs
@@ -118,6 +131,10 @@
     ./bench quit                       test run: quit the app as ⌘Q does
     ./bench middle ID X Y              test run: the middle button clicked at X Y of a tab's page
     ./bench pin ID [off|home]          test run: pin a tab, unpin it, or double-click it (home)
+    ./bench scrollframes [bare] [census] test run, probe started hidden: the page in front flung up and down in the
+                                       window staged off every screen (or a bare WKWebView beside it), each display
+                                       frame timed; census: the window's layers the window server draws apart
+                                       (Tests/scroll_perf.py drives it)
     ./bench fill [STEPS]               test run: the page reporting its scroll STEPS times, each timed until the window rests
     ./bench peek URL|close             test run: the peek panel over the tab in front, as a shift-click opens it
     ./bench window                     test run: open the browser's window if a hidden probe came up without it
@@ -142,14 +159,14 @@
                                        import on|off|extensions|BROWSER,
                                        look light|dark|system, sidebar on|off, side left|right, spaces on|off, sharedpins on|off, swipepages on|off, confirm on|off, hides on|off,
                                        folded on|off, peek on|off, peeklink keep|close, pages120 never|onPower|always,
-                                       cards on|off (the page as a card), fullscreen on|off (test run: the
+                                       cards on|off (the page as a card), glass on|off, shield on|off (test run), fullscreen on|off (test run: the
                                        window's full screen as the chrome sees it, the window staying put),
                                        gpc on|off, clickids on|off (test run: Settings › Privacy's switches)
 
-Needs Settings › General › "Let a script drive Search" switched on in the
-running app. IDs are the first characters of a tab's id, as `tabs` prints
-them. With --test, talks to a SEARCH_PROBE run instead of the real one;
-with --world NAME, to a SEARCH_PROBE=NAME run, the world "Search (NAME)".
+Needs Settings › About › Developer › "Let a script drive Search" switched on
+in the running app. Copy the token there and set SEARCH_BENCH_TOKEN in the
+environment. IDs are the first characters of a tab's id, as `tabs` prints
+them. With --test or --world NAME, talks to a test run without a token.
 """
 
 import json
@@ -172,7 +189,7 @@ def ask(path, request):
         try:
             s.connect(path)
         except (FileNotFoundError, ConnectionRefusedError):
-            sys.exit("Search isn't listening — is it open, with Settings › General › "
+            sys.exit("Search isn't listening — is it open, with Settings › About › Developer › "
                      "“Let a script drive Search” on?")
         s.sendall((json.dumps(request) + "\n").encode())
         chunks = []
@@ -285,6 +302,10 @@ def main(argv):
     elif verb == "ext-answer":
         if len(args) != 1 or args[0] not in ("yes", "no", "ask"): sys.exit("usage: bench ext-answer yes|no|ask")
         request["answer"] = args[0]
+    elif verb == "ext-check":
+        if len(args) > 2: sys.exit("usage: bench ext-check [AGE] [BASE]")
+        if args: request["age"] = float(args[0])
+        if len(args) > 1: request["base"] = args[1]
     elif verb == "ext-shot":
         if len(args) != 2: sys.exit("usage: bench ext-shot ID PATH")
         request["id"] = args[0]
@@ -307,7 +328,7 @@ def main(argv):
         if len(args) < 2: sys.exit("usage: bench press KEYCODE CHARS [cmd] [shift] [ctrl] [opt]")
         request["code"], request["chars"], request["mods"] = int(args[0]), args[1], args[2:]
     elif verb == "textcheck":
-        if not 1 <= len(args) <= 2: sys.exit("usage: bench textcheck ID [quotes|dashes|replacement]")
+        if not 1 <= len(args) <= 2: sys.exit("usage: bench textcheck ID [quotes|dashes|replacement|autocorrect|predictions]")
         request["id"] = args[0]
         if len(args) == 2: request["toggle"] = args[1]
     elif verb == "key":
@@ -321,6 +342,11 @@ def main(argv):
         if not 1 <= len(args) <= 2: sys.exit("usage: bench strip PATH [WIDTH]")
         request["path"] = os.path.abspath(args[0])
         if len(args) == 2: request["width"] = float(args[1])
+    elif verb == "devtools":
+        acts = ("install", "remove", "pick", "load", "open", "close")
+        if len(args) > 2 or (args and args[0] not in acts): sys.exit("usage: bench devtools [install|remove|pick|load ID | open ITEM | close]")
+        if args: request["action"] = args[0]
+        if len(args) == 2: request["item" if args[0] == "open" else "id"] = args[1]
     elif verb == "consent":
         if len(args) > 1 or (args and args[0] not in ("grant", "revoke")): sys.exit("usage: bench consent [grant|revoke]")
         if args: request["action"] = args[0]
@@ -422,6 +448,35 @@ def main(argv):
         elif len(args) >= 2 and args[1] == "new": request["id"], request["new"], request["name"] = args[0], True, " ".join(args[2:])
         elif len(args) >= 2: request["id"], request["name"] = args[0], " ".join(args[1:])
         elif args: sys.exit("usage: bench group [ID new [NAME] | ID NAME | ID none | fold NAME | close NAME]")
+    elif verb == "pinfolder":
+        usage = ("usage: bench pinfolder [on|off|drawn|pin ID|new NAME [ID] [in FOLDER]|move ID FOLDER|none [before|after ID2]"
+                 "|fold NAME|open NAME|rename NAME TO|nest NAME PARENT|none|delete NAME"
+                 "|live URL [in FOLDER]|refresh NAME|openitem NAME TITLE]")
+        if not args: request["action"] = "state"
+        elif args[0] in ("on", "off", "drawn", "state") and len(args) == 1: request["action"] = args[0]
+        elif args[0] == "pin" and len(args) == 2: request["action"], request["id"] = "pin", args[1]
+        elif args[0] == "new" and len(args) >= 2:
+            request["action"], request["name"] = "new", args[1]
+            rest = args[2:]
+            if len(rest) >= 2 and rest[-2] == "in": request["in"], rest = rest[-1], rest[:-2]
+            if len(rest) == 1: request["id"] = rest[0]
+            elif rest: sys.exit(usage)
+        elif args[0] == "move" and len(args) in (3, 5):
+            request["action"], request["id"], request["folder"] = "move", args[1], args[2]
+            if len(args) == 5:
+                if args[3] not in ("before", "after"): sys.exit(usage)
+                request["after"], request["anchor"] = args[3] == "after", args[4]
+        elif args[0] in ("fold", "open", "delete") and len(args) == 2: request["action"], request["name"] = args[0], args[1]
+        elif args[0] == "rename" and len(args) == 3: request["action"], request["name"], request["to"] = "rename", args[1], args[2]
+        elif args[0] == "nest" and len(args) == 3: request["action"], request["name"], request["parent"] = "nest", args[1], args[2]
+        elif args[0] == "live" and len(args) in (2, 4):
+            request["action"], request["url"] = "live", args[1]
+            if len(args) == 4:
+                if args[2] != "in": sys.exit(usage)
+                request["in"] = args[3]
+        elif args[0] == "refresh" and len(args) == 2: request["action"], request["name"] = "refresh", args[1]
+        elif args[0] == "openitem" and len(args) == 3: request["action"], request["name"], request["title"] = "openitem", args[1], args[2]
+        else: sys.exit(usage)
     elif verb == "popups":
         if not args: sys.exit("usage: bench popups ID [open N|allow] | sites | remove SITE")
         if args[0] == "sites": request["action"] = "sites"
@@ -504,6 +559,10 @@ def main(argv):
         request["id"] = args[0]
         request["off"] = args[1:] == ["off"]
         request["home"] = args[1:] == ["home"]
+    elif verb == "scrollframes":
+        if any(a not in ("bare", "census") for a in args): sys.exit("usage: bench scrollframes [bare] [census]")
+        request["bare"] = "bare" in args
+        if "census" in args: request["action"] = "census"
     elif verb == "fill":
         if len(args) > 1: sys.exit("usage: bench fill [STEPS]")
         if args: request["steps"] = int(args[0])
@@ -593,6 +652,9 @@ def main(argv):
     elif verb not in ("tabs", "probe", "extensions", "import-preview", "quit"):
         sys.exit(f"unknown command “{verb}” — see bench help")
 
+    token = os.environ.get("SEARCH_BENCH_TOKEN") if world is None else None
+    if token:
+        request["token"] = token
     answer = ask(os.path.join(folder(world), "bench.sock"), request)
     # A test run that let a window onto a screen has failed, whatever it was doing.
     if answer.get("onScreen"):

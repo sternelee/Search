@@ -32,6 +32,38 @@ final class PopupGestureTests: XCTestCase {
         XCTAssertFalse(permission.take(origin: "same", now: 22.1))
     }
 
+    /// Idea 1215: SharePoint's Excel frame hands "Open in Desktop App" over
+    /// a moment after the click in it; once, from that frame only, and
+    /// without spending the window the click grants.
+    func testHandOffAfterAClickInTheSameFrameOnce() {
+        var permission = PopupGesture()
+        let frame = "https://excel.officeapps.live.com:443"
+        XCTAssertFalse(permission.takeHandOff(origin: frame, now: 10))
+        permission.record(origin: frame, kind: "input", now: 10)
+        XCTAssertFalse(permission.takeHandOff(origin: "https://ads.example:443", now: 10.5))
+        XCTAssertFalse(permission.takeHandOff(origin: nil, now: 10.5))
+        XCTAssertTrue(permission.takeHandOff(origin: frame, now: 11))
+        XCTAssertFalse(permission.takeHandOff(origin: frame, now: 11.1))
+        XCTAssertTrue(permission.take(origin: frame, now: 11.2))
+        permission.record(origin: frame, kind: "input", now: 20)
+        XCTAssertFalse(permission.takeHandOff(origin: frame, now: 25.5))
+    }
+
+    /// Idea 1315: OneDrive's own Open in app, a click on the page itself,
+    /// has Word's frame of another site hand the link over; once. A click
+    /// in one frame still lets no other frame do it.
+    func testHandOffFromAFrameAfterAClickOnThePageOnce() {
+        var permission = PopupGesture()
+        let page = "https://onedrive.live.com:443", frame = "https://word.cloud.microsoft:443"
+        permission.record(origin: page, kind: "input", mainFrame: true, now: 10)
+        XCTAssertTrue(permission.takeHandOff(origin: frame, now: 11))
+        XCTAssertFalse(permission.takeHandOff(origin: frame, now: 11.1))
+        permission.record(origin: page, kind: "input", mainFrame: true, now: 20)
+        XCTAssertFalse(permission.takeHandOff(origin: frame, now: 25.5))
+        permission.record(origin: frame, kind: "input", now: 30)
+        XCTAssertFalse(permission.takeHandOff(origin: "https://ads.example:443", now: 30.5))
+    }
+
     func testAsyncRequestCanOpenOnceWithinActivationWindow() {
         var permission = PopupGesture()
         XCTAssertFalse(permission.take(origin: "https://example.com:443", now: 10))
@@ -177,6 +209,66 @@ final class PopupGestureTests: XCTestCase {
         XCTAssertFalse(permission.take(origin: "same", mainFrame: true, now: 20.1))
     }
 
+    /// #1888: a window a page opens for a press with ⌘ held — a
+    /// palette's ⌘↵, a row's ⌘-click — goes behind, as a ⌘-clicked link's
+    /// tab does; ⇧ as well brings it forward, for the middle button too.
+    func testCommandSendsTheWindowBehindUnlessShift() {
+        var gesture = PopupGesture()
+        gesture.record(origin: "a", kind: "input", now: 1)
+        XCTAssertFalse(gesture.behind)
+        gesture.record(origin: "a", kind: "input", command: true, now: 2)
+        XCTAssertTrue(gesture.behind)
+        // The click that follows the ⌘ press is the same interaction.
+        gesture.record(origin: "a", kind: "click", now: 2.1)
+        XCTAssertTrue(gesture.behind)
+        gesture.record(origin: "a", kind: "input", command: true, shift: true, now: 3)
+        XCTAssertFalse(gesture.behind)
+        gesture.record(origin: "a", kind: "middle", now: 4)
+        XCTAssertTrue(gesture.behind)
+        gesture.record(origin: "a", kind: "middle", shift: true, now: 5)
+        XCTAssertFalse(gesture.behind)
+        // An assistive click on its own, with ⌘: behind as well.
+        gesture.record(origin: "b", kind: "click", command: true, now: 9)
+        XCTAssertTrue(gesture.behind)
+    }
+
+    func testRelayReadsTheKeysHeldFromItsMessage() {
+        func read(_ body: String) -> String? {
+            PopupGestureRelay.read(body).map { "\($0.kind) \($0.command) \($0.shift)" }
+        }
+        XCTAssertEqual(read("input"), "input false false")
+        XCTAssertEqual(read("input+cmd"), "input true false")
+        XCTAssertEqual(read("middle+cmd+shift"), "middle true true")
+        XCTAssertEqual(read("click+shift"), "click false true")
+        XCTAssertNil(read("other+cmd"))
+        XCTAssertNil(read("input+opt"))
+    }
+
+    func testRelaySaysWhichKeysWereHeld() throws {
+        let context = try XCTUnwrap(JSContext())
+        context.evaluateScript("""
+        var sent = [], listeners = {};
+        var window = { webkit: { messageHandlers: { officePopupGesture: {
+          postMessage: function (kind) { sent.push(kind); }
+        } } } };
+        function addEventListener(type, callback) { listeners[type] = callback; }
+        """)
+        context.evaluateScript(PopupGestureRelay.script)
+        context.evaluateScript("""
+        listeners.keydown({ type: 'keydown', key: 'Meta', metaKey: true, isTrusted: true });
+        listeners.keydown({ type: 'keydown', key: 'Enter', metaKey: true, isTrusted: true });
+        listeners.keyup({ type: 'keyup', key: 'Enter', isTrusted: true });
+        listeners.keydown({ type: 'keydown', key: 'Enter', metaKey: true, shiftKey: true, isTrusted: true });
+        listeners.keyup({ type: 'keyup', key: 'Enter', isTrusted: true });
+        listeners.mousedown({ type: 'mousedown', button: 0, metaKey: true, isTrusted: true });
+        listeners.mousedown({ type: 'mousedown', button: 1, shiftKey: true, isTrusted: true });
+        listeners.mousedown({ type: 'mousedown', button: 0, metaKey: true, isTrusted: false });
+        """)
+        XCTAssertEqual(context.evaluateScript("JSON.stringify(sent)")?.toString(),
+                       #"["input+cmd","input+cmd+shift","input+cmd","middle+shift"]"#)
+        XCTAssertNil(context.exception)
+    }
+
     func testRelayIgnoresRepeatedKeysAndSyntheticEvents() throws {
         let context = try XCTUnwrap(JSContext())
         context.evaluateScript("""
@@ -208,6 +300,23 @@ final class PopupGestureTests: XCTestCase {
         """)
         XCTAssertEqual(context.evaluateScript("JSON.stringify(sent)")?.toString(), "[\"input\",\"click\"]")
         XCTAssertNil(context.exception)
+    }
+
+    /// A #fragment jump on the same page keeps the click; leaving the
+    /// document does not (idea 1200).
+    func testFragmentJumpKeepsTheDocument() {
+        let page = URL(string: "https://teams.example/v2/")!
+        let leaves = { (to: String, reload: Bool, method: String?) in
+            PopupGesture.leavesDocument(to: URL(string: to), from: page, reload: reload, method: method)
+        }
+        XCTAssertFalse(leaves("https://teams.example/v2/#signin", false, "GET"))
+        XCTAssertFalse(leaves("https://teams.example/v2/#signin", false, nil))
+        XCTAssertTrue(leaves("https://teams.example/v2/#signin", true, "GET"), "a reload is a new document")
+        XCTAssertTrue(leaves("https://teams.example/v2/#signin", false, "POST"), "a POST is a new document")
+        XCTAssertTrue(leaves("https://teams.example/v2/", false, "GET"), "the same address without a fragment loads it again")
+        XCTAssertTrue(leaves("https://teams.example/other#signin", false, "GET"))
+        XCTAssertTrue(leaves("https://login.example/#signin", false, "GET"))
+        XCTAssertTrue(PopupGesture.leavesDocument(to: URL(string: "https://teams.example/v2/#a"), from: nil, reload: false, method: "GET"))
     }
 
 }

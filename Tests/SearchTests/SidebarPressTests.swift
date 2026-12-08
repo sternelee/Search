@@ -12,7 +12,14 @@ final class SidebarPressTests: XCTestCase {
 
     override func tearDown() async throws {
         for window in windows { window.contentView = nil; window.close() }
-        for browser in browsers { browser.cancelTabEdit(); browser.closeAll() }
+        // Pins are kept for the space in every window (Pins.swift): put down,
+        // or the next test's column starts with them, its rows lower than
+        // rowPoint has them, and a drag from there carries a pin, not the row.
+        for browser in browsers {
+            browser.cancelTabEdit()
+            for tab in browser.tabs where tab.pin != nil { browser.unpin(tab) }
+            browser.closeAll()
+        }
         restorePreferences?()
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
@@ -22,7 +29,7 @@ final class SidebarPressTests: XCTestCase {
     }
 
     override class func setUp() {
-        setenv("SEARCH_PROBE", "sidebar-press-\(getpid())", 1)
+        TestWorld.enter()
         super.setUp()
     }
 
@@ -40,6 +47,44 @@ final class SidebarPressTests: XCTestCase {
         try await send(.leftMouseDown, at: point, in: window)
         try await send(.leftMouseUp, at: point, in: window)
         XCTAssertEqual(browser.editingTab, first.id, "A fresh click on the active row still edits")
+    }
+
+    func testEditedRowTakesTheKeys() async throws {
+        let browser = makeBrowser()
+        let window = makeWindow(browser)
+        try await settle()
+        let point = rowPoint(0, in: window)
+        for _ in 0..<2 {
+            try await send(.leftMouseDown, at: point, in: window)
+            try await send(.leftMouseUp, at: point, in: window)
+        }
+        try await settle()
+        XCTAssertEqual(browser.editingTab, browser.tabs[0].id)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView, "The row's field must have the keys")
+        XCTAssertEqual(editor.selectedRange().length, (editor.string as NSString).length)
+        XCTAssertFalse(editor.string.isEmpty)
+    }
+
+    func testRowLeftPickedAloneSelectsOnPressAgain() async throws {
+        let browser = makeBrowser()
+        let active = try XCTUnwrap(browser.active)
+        let index = try XCTUnwrap(browser.shownTabs.firstIndex { $0.id != active.id })
+        let other = browser.shownTabs[index]
+        let window = makeWindow(browser)
+        try await settle()
+        // ⌘ picks it along with the tab you're on.
+        browser.extendTabSelection(to: other, modifiers: .command)
+        try await settle()
+        XCTAssertTrue(browser.isPickedAmongOthers(other))
+        // Still picked, but alone now: its row's press is a plain press again.
+        browser.extendTabSelection(to: active, modifiers: .command)
+        try await settle()
+        XCTAssertEqual(browser.selectedTabIDs, [other.id])
+        XCTAssertFalse(browser.isPickedAmongOthers(other))
+        let point = rowPoint(index, in: window)
+        try await send(.leftMouseDown, at: point, in: window)
+        XCTAssertEqual(browser.activeID, other.id, "The page must change while the button is held")
+        try await send(.leftMouseUp, at: point, in: window)
     }
 
     func testPressThenDragStillReordersWithoutEditing() async throws {
@@ -199,10 +244,13 @@ final class SidebarPressTests: XCTestCase {
         let window = makeWindow(root: ControlsFixture(select: { selected += 1 }, mute: {}, close: {}))
         try await settle()
         let point = NSPoint(x: 60, y: 20)
+        // Through the app's own queue, as a real click comes: which button
+        // went down is the event's, and only an event the app took off its
+        // queue says so.
         for (down, up) in [(NSEvent.EventType.rightMouseDown, NSEvent.EventType.rightMouseUp),
                            (.otherMouseDown, .otherMouseUp)] {
-            try await send(down, at: point, in: window)
-            try await send(up, at: point, in: window)
+            try await post(down, at: point, in: window)
+            try await post(up, at: point, in: window)
         }
         XCTAssertEqual(selected, 0, "Only the left button selects on press; right-click stays the menu's")
     }
@@ -245,7 +293,13 @@ final class SidebarPressTests: XCTestCase {
                 try await send(.leftMouseDragged, at: last, in: window)
             }
             try await Task.sleep(for: .milliseconds(100))
-            XCTAssertNotEqual(browser.tabs.map(\.id), before, "\(kind): moved while the button is still down")
+            // A pin moves under the hand; a row shows its place by a ghost
+            // and moves the tabs once, when it is let go (#2153).
+            if kind == "pin" {
+                XCTAssertNotEqual(browser.tabs.map(\.id), before, "\(kind): moved while the button is still down")
+            } else {
+                XCTAssertEqual(browser.tabs.map(\.id), before, "\(kind): the tabs wait for the release, a ghost shows the place")
+            }
             // Held still a little, then let go (not long: a window off the
             // screen gets no real button, and a pin's tooltip ends the drag).
             try await Task.sleep(for: .milliseconds(150))
@@ -258,15 +312,22 @@ final class SidebarPressTests: XCTestCase {
         }
     }
 
-    func testStripPillStillSelectsOnClick() async throws {
+    func testStripPillSelectsOnPressWithoutEditingOnRelease() async throws {
         let browser = makeBrowser()
         browser.prefs.sidebar = false
         let second = browser.tabs[1]
         let window = makeStripWindow(browser)
         try await settle()
+        XCTAssertNotEqual(browser.activeID, second.id)
+        try await send(.leftMouseDown, at: pillPoint(1), in: window)
+        XCTAssertEqual(browser.activeID, second.id, "The tab must come forward while the button is held, not on the release")
+        XCTAssertNil(browser.editingTab)
+        try await send(.leftMouseUp, at: pillPoint(1), in: window)
+        XCTAssertNil(browser.editingTab, "Releasing the press that picked the tab must not open its address")
+        // A fresh click on the tab you are on still opens its address.
         try await send(.leftMouseDown, at: pillPoint(1), in: window)
         try await send(.leftMouseUp, at: pillPoint(1), in: window)
-        XCTAssertEqual(browser.activeID, second.id, "Watching the press for the pill to give must leave its click alone")
+        XCTAssertEqual(browser.editingTab, second.id)
     }
 
     func testStripPillPressThenDragStillReorders() async throws {
@@ -340,8 +401,28 @@ final class SidebarPressTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(250))
     }
 
+    /// As PinStuckTests posts: to this app alone, taken off the queue here.
+    private func post(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) async throws {
+        NSApp.postEvent(try event(type, at: point, in: window), atStart: false)
+        // Until this one is through, however many are queued before it:
+        // what earlier tests left on the queue (their windows' AppKit events,
+        // forty and more by this point of a full run) ran past a count of
+        // twenty, and the press was never sent.
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            guard let queued = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.2),
+                                               inMode: .default, dequeue: true) else { break }
+            NSApp.sendEvent(queued)
+            if queued.type == type, queued.window === window { break }
+        }
+        try await Task.sleep(for: .milliseconds(30))
+    }
+
     private func send(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow, clicks: Int = 1) async throws {
-        window.sendEvent(try event(type, at: point, in: window, clicks: clicks))
+        // Through the app, as a real click comes: its local event monitors
+        // see it, TabClick's among them, which reads a double-click's count
+        // from the press (idea 1216). Straight to the window, they never did.
+        NSApp.sendEvent(try event(type, at: point, in: window, clicks: clicks))
         try await Task.sleep(for: .milliseconds(30))
     }
 

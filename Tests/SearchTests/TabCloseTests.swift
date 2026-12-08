@@ -12,7 +12,7 @@ final class TabCloseTests: XCTestCase {
     private var oldCloseGoesBack = false
 
     override class func setUp() {
-        setenv("SEARCH_PROBE", "tab-close-\(getpid())", 1)
+        TestWorld.enter()
         super.setUp()
     }
 
@@ -80,6 +80,19 @@ final class TabCloseTests: XCTestCase {
         XCTAssertEqual(browser.activeID, c.id)
         browser.close(c)
         XCTAssertEqual(browser.activeID, b.id)
+    }
+
+    func testPuttingAwayBackgroundPinKeepsActiveTab() {
+        let (a, _, c) = viewedBAC()
+        browser.pin(a)
+        defer { browser.unpin(a) }
+        XCTAssertFalse(a.asleep)
+
+        browser.closeTab(a)
+
+        XCTAssertEqual(browser.activeID, c.id)
+        XCTAssertTrue(a.asleep)
+        XCTAssertNotNil(a.pin)
     }
 
     func testOrderInTheRowDoesNotMatter() {

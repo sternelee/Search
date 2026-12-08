@@ -34,6 +34,9 @@ final class Float {
     /// Asked every half second while the window is up, for the line along the
     /// bottom edge.
     var onProgress: ((@escaping (Double, Bool) -> Void) -> Void)?
+    /// Asked every half second while the window is up: whether the video
+    /// has gone from its page (Isolate.gone), and the window with it.
+    var onGone: ((@escaping (Bool) -> Void) -> Void)?
 
     private var ticker: Timer?
 
@@ -60,6 +63,16 @@ final class Float {
     /// along (Settings › General). Off unless asked for.
     static var flicks = false
 
+    /// A button that tucks the window into a corner (Settings › Browsing).
+    /// Off unless asked for. The window up now hears a change at once.
+    static weak var shown: Float?
+    static var minimizes = false {
+        didSet { shown?.controls?.offerMinimize(minimizes) }
+    }
+
+    /// The minimize button, pressed with no pointer. For the bench.
+    func benchTuck() { controls?.benchMinimize() }
+
     /// Where a flick sends the window, a margin in from the edges of
     /// `area`. A swipe clearly both ways — between about 22° and 68° — takes
     /// it to the corner it points at; a straighter one along its stronger
@@ -80,6 +93,32 @@ final class Float {
         NSPoint(x: right ? area.maxX - sliver : area.minX - frame.width + sliver, y: frame.minY)
     }
 
+    /// Where a dragged window lands: wherever the pointer takes it, but held
+    /// inside `area`, so pulled at a side it stops flush against it instead
+    /// of slipping off the screen. Too big to fit, its top left stays in view.
+    nonisolated static func kept(_ frame: NSRect, in area: NSRect) -> NSPoint {
+        NSPoint(
+            x: max(area.minX, min(frame.minX, area.maxX - frame.width)),
+            y: min(area.maxY - frame.height, max(frame.minY, area.minY))
+        )
+    }
+
+    /// Where on a screen a dragged window may go: all of it but the menu
+    /// bar, `margin` in from the edges. The Dock is no wall: the window can
+    /// go behind it, as other windows do.
+    nonisolated static func room(frame: NSRect, visible: NSRect, margin: CGFloat = 6) -> NSRect {
+        NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: visible.maxY - frame.minY)
+            .insetBy(dx: margin, dy: margin)
+    }
+
+    /// How far past where it is kept a window pulled `over` that far goes:
+    /// at once a little, then less and less, never past `reach`, the way a
+    /// scroll view gives at its end. Let go, it springs back.
+    nonisolated static func stretch(_ over: CGFloat, reach: CGFloat = 28) -> CGFloat {
+        guard over != 0 else { return 0 }
+        return copysign(reach * (1 - exp(-0.55 * abs(over) / reach)), over)
+    }
+
     /// Whether the window can go into that side of `area`, one of `screens`:
     /// not where another screen carries on, where it would only slide onto
     /// that one instead.
@@ -88,14 +127,99 @@ final class Float {
         return !screens.contains { !$0.contains(area) && $0.intersects(beyond) }
     }
 
+    /// Where the mouse can pull the floating window to resize it: all four
+    /// corners and all four edges, instead of one corner alone (#1728).
+    enum ResizeHandle: Equatable, CaseIterable {
+        case topLeft, topRight, bottomLeft, bottomRight
+        case left, right, top, bottom
+    }
+
+    /// Which resize handle sits under `point` in `bounds`, or nil for the
+    /// middle (which moves the window). The top corners stop clear of the
+    /// close and return buttons (14 pt in from the top and sides), while the
+    /// bottom corners take a wider square past the rounded corner.
+    nonisolated static func resizeHandle(at point: NSPoint, in bounds: NSRect) -> ResizeHandle? {
+        guard bounds.contains(point) else { return nil }
+        let edge: CGFloat = 10
+        let corner: CGFloat = 26
+        let topClear: CGFloat = 14
+        let left = point.x - bounds.minX
+        let right = bounds.maxX - point.x
+        let bottom = point.y - bounds.minY
+        let top = bounds.maxY - point.y
+
+        if left < corner && bottom < corner { return .bottomLeft }
+        if right < corner && bottom < corner { return .bottomRight }
+        if (left < corner && top < topClear) || (left < topClear && top < corner) { return .topLeft }
+        if (right < corner && top < topClear) || (right < topClear && top < corner) { return .topRight }
+        if left < edge { return .left }
+        if right < edge { return .right }
+        if bottom < edge { return .bottom }
+        if top < edge { return .top }
+        return nil
+    }
+
+    /// The new window frame for pulling `handle` by `delta` from `was`,
+    /// keeping the video's aspect ratio and anchoring the opposite corner or
+    /// edge so the side you aren't pulling stays put.
+    nonisolated static func resizedFrame(
+        from was: NSRect,
+        by delta: CGVector,
+        handle: ResizeHandle,
+        minWidth: CGFloat,
+        maxWidth: CGFloat
+    ) -> NSRect {
+        guard was.width > 0, was.height > 0 else { return was }
+        let ratio = was.height / was.width
+        // Continuous across every drag direction on a corner: dragging straight
+        // out along either axis tracks 1:1, and diagonal drags follow the
+        // stronger move without jumping when crossing an axis.
+        func combine(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+            if a >= 0 && b >= 0 { return max(a, b) }
+            if a <= 0 && b <= 0 { return min(a, b) }
+            return a + b
+        }
+
+        let change: CGFloat
+        switch handle {
+        case .right: change = delta.dx
+        case .left: change = -delta.dx
+        case .top: change = delta.dy / ratio
+        case .bottom: change = -delta.dy / ratio
+        case .bottomRight: change = combine(delta.dx, -delta.dy / ratio)
+        case .bottomLeft: change = combine(-delta.dx, -delta.dy / ratio)
+        case .topRight: change = combine(delta.dx, delta.dy / ratio)
+        case .topLeft: change = combine(-delta.dx, delta.dy / ratio)
+        }
+
+        let wide = min(max(minWidth, was.width + change), max(minWidth, maxWidth))
+        let tall = wide * ratio
+
+        let x: CGFloat
+        switch handle {
+        case .right, .topRight, .bottomRight: x = was.minX
+        case .left, .topLeft, .bottomLeft: x = was.maxX - wide
+        case .top, .bottom: x = was.midX - wide / 2
+        }
+
+        let y: CGFloat
+        switch handle {
+        case .bottom, .bottomLeft, .bottomRight: y = was.maxY - tall
+        case .top, .topLeft, .topRight: y = was.minY
+        case .left, .right: y = was.midY - tall / 2
+        }
+
+        return NSRect(x: x, y: y, width: wide, height: tall)
+    }
+
     /// Screens a test run's bench makes up, far off the real ones, for the
     /// window to flick and dock about (see `float` in Bench.swift). Nil
     /// everywhere else.
     static var benchScreens: [NSRect]?
 
     /// `still`: the video as it was in its tab, cut out of a picture of the
-    /// page (see `still(of:picture:page:)`), shown until the page is laid out
-    /// at this window's size.
+    /// page with the rest of it hidden (see `still(of:picture:page:)`),
+    /// shown until the page is laid out at this window's size.
     func lift(_ page: NSView, still: NSImage? = nil) {
         guard panel == nil else { return }
         self.page = page
@@ -194,12 +318,16 @@ final class Float {
             }
         }
         controls.onSkip = { [weak self] seconds in self?.onSkip?(seconds) }
+        // Brought up to date as the pointer arrives, being asked for only
+        // while it is there.
+        controls.onEnter = { [weak self] in self?.refreshControls() }
         ground.addSubview(controls)
         self.controls = controls
 
         panel.contentView = ground
         panel.orderFrontRegardless()
         self.panel = panel
+        Float.shown = self
 
         // Off once the page has drawn a frame at the window's size with the
         // video alone in it, and never later than the limit: a page that
@@ -212,9 +340,10 @@ final class Float {
             uncover()
         }
 
-        ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                // Gone without drop(), the timer would otherwise tick forever.
+                guard let self else { return timer.invalidate() }
 
                 // A window that no longer holds the page has nothing to show
                 // and no reason to exist. Something else took the page back —
@@ -226,11 +355,26 @@ final class Float {
                     return
                 }
 
-                self.onProgress? { through, playing in
-                    self.controls?.progress = through
-                    self.controls?.playing = playing
+                // The bar and the pause button are drawn only while the
+                // pointer is over the window: asked then, not every half
+                // second for a page nobody is looking at.
+                if self.controls?.isNear == true { self.refreshControls() }
+
+                // A video that ended or went closes its window, rather than
+                // leave the page's black in it (idea 923).
+                self.onGone? { [weak self] gone in
+                    guard gone, let self, self.panel != nil, self.page?.superview === ground else { return }
+                    self.onClose?()
                 }
             }
+        }
+    }
+
+    /// How far through the video is, and whether it plays, for the controls.
+    private func refreshControls() {
+        onProgress? { [weak self] through, playing in
+            self?.controls?.progress = through
+            self?.controls?.playing = playing
         }
     }
 
@@ -258,6 +402,7 @@ final class Float {
     /// window is kept as it was, not as the sliver it is.
     private var restingFrame: NSRect? {
         guard let panel else { return nil }
+        if let home = controls?.tuckedFrom { return home }
         guard let home = controls?.dockedFrom else { return panel.frame }
         return NSRect(origin: home, size: panel.frame.size)
     }
@@ -273,6 +418,7 @@ final class Float {
         keeping = []
         ticker?.invalidate()
         ticker = nil
+        if Float.shown === self { Float.shown = nil }
         (page as? WKWebView)?.allowsMagnification = true
         page?.removeFromSuperview()
         page = nil
@@ -288,7 +434,7 @@ final class Float {
         guard let cover else { return }
         self.cover = nil
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.12
+            context.duration = Motion.seconds(0.12)
             cover.animator().alphaValue = 0
         }, completionHandler: {
             cover.removeFromSuperview()
@@ -317,7 +463,8 @@ final class Float {
     }
 
     /// What a small window of video needs, and nothing else: a way out, a way
-    /// back, a way to stop it, and a way to step over the bit you missed.
+    /// back, and, when Settings asks, a way to tuck it small. A way to stop
+    /// it, and a way to step over the bit you missed.
     ///
     /// Out of sight until the pointer is over the window — the whole point of
     /// this window is the picture.
@@ -326,6 +473,7 @@ final class Float {
         var onReturn: (() -> Void)?
         var onPlayPause: (() -> Void)?
         var onSkip: ((Double) -> Void)?
+        var onEnter: (() -> Void)?
 
         var playing = true {
             didSet { pause.image = glyph(playing ? "pause.fill" : "play.fill", 17) }
@@ -337,6 +485,7 @@ final class Float {
         }
 
         private let close = NSButton()
+        private let tuck = NSButton()
         private let back = NSButton()
         private let pause = NSButton()
         private let rewind = NSButton()
@@ -344,6 +493,8 @@ final class Float {
         private let scrim = CAGradientLayer()
         private let line = Line()
         private var near = false
+        /// Whether the pointer is over the window, where the controls show.
+        var isNear: Bool { near }
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -362,6 +513,8 @@ final class Float {
             layer?.addSublayer(scrim)
 
             dress(close, "xmark", 11, round: 15, action: #selector(pressedClose))
+            dress(tuck, "minus", 11, round: 15, action: #selector(pressedMinimize))
+            tuck.isHidden = !Float.minimizes
             dress(back, "arrow.up.forward", 12, round: 15, action: #selector(pressedReturn))
             dress(rewind, "gobackward.15", 15, round: 19, action: #selector(pressedRewind))
             dress(pause, "pause.fill", 17, round: 25, action: #selector(pressedPause))
@@ -375,7 +528,7 @@ final class Float {
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError() }
 
-        private var buttons: [NSButton] { [close, back, rewind, pause, forward] }
+        private var buttons: [NSButton] { [close, tuck, back, rewind, pause, forward] }
 
         private func dress(
             _ button: NSButton,
@@ -411,6 +564,7 @@ final class Float {
             CATransaction.commit()
 
             close.frame = NSRect(x: 14, y: bounds.height - 44, width: 30, height: 30)
+            tuck.frame = NSRect(x: 52, y: bounds.height - 44, width: 30, height: 30)
             back.frame = NSRect(x: bounds.width - 44, y: bounds.height - 44, width: 30, height: 30)
 
             let middle = bounds.midY - 25
@@ -433,18 +587,21 @@ final class Float {
             )
         }
 
-        override func mouseEntered(with event: NSEvent) { fade(to: 1) }
+        override func mouseEntered(with event: NSEvent) {
+            fade(to: 1)
+            onEnter?()
+        }
         override func mouseExited(with event: NSEvent) { fade(to: 0) }
 
         private func fade(to value: CGFloat) {
             near = value > 0
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.16
+                context.duration = Motion.seconds(0.16)
                 buttons.forEach { $0.animator().alphaValue = value }
                 line.animator().alphaValue = value
             }
             CATransaction.begin()
-            CATransaction.setAnimationDuration(0.16)
+            CATransaction.setAnimationDuration(Motion.seconds(0.16))
             scrim.opacity = Swift.Float(value)
             CATransaction.commit()
         }
@@ -459,7 +616,7 @@ final class Float {
         override func hitTest(_ point: NSPoint) -> NSView? {
             let inside = convert(point, from: superview)
             if near {
-                for button in buttons where button.frame.contains(inside) {
+                for button in buttons where !button.isHidden && button.frame.contains(inside) {
                     return button
                 }
             }
@@ -470,17 +627,49 @@ final class Float {
 
         private var grab = NSPoint.zero
         private var origin = NSRect.zero
-        private var stretching = false
+        private var resizing: ResizeHandle?
 
-        private func atCorner(_ point: NSPoint) -> Bool {
-            point.x > bounds.maxX - 22 && point.y < bounds.minY + 22
+        private static func cursor(for handle: ResizeHandle) -> NSCursor {
+            if #available(macOS 15, *) {
+                switch handle {
+                case .topLeft: return .frameResize(position: .topLeft, directions: .all)
+                case .topRight: return .frameResize(position: .topRight, directions: .all)
+                case .bottomLeft: return .frameResize(position: .bottomLeft, directions: .all)
+                case .bottomRight: return .frameResize(position: .bottomRight, directions: .all)
+                case .left: return .frameResize(position: .left, directions: .all)
+                case .right: return .frameResize(position: .right, directions: .all)
+                case .top: return .frameResize(position: .top, directions: .all)
+                case .bottom: return .frameResize(position: .bottom, directions: .all)
+                }
+            }
+            switch handle {
+            case .left, .right: return .resizeLeftRight
+            case .top, .bottom: return .resizeUpDown
+            case .topLeft, .topRight, .bottomLeft, .bottomRight: return .crosshair
+            }
         }
 
         override func resetCursorRects() {
-            addCursorRect(
-                NSRect(x: bounds.maxX - 22, y: bounds.minY, width: 22, height: 22),
-                cursor: .crosshair
-            )
+            // While docked only a sliver shows and clicking it undocks.
+            guard docked == nil else { return }
+            let w = bounds.width, h = bounds.height
+            let edge: CGFloat = 10
+            let corner: CGFloat = 26
+            let topClear: CGFloat = 14
+            guard w > corner * 2, h > corner * 2 else { return }
+
+            addCursorRect(NSRect(x: 0, y: 0, width: corner, height: corner), cursor: Self.cursor(for: .bottomLeft))
+            addCursorRect(NSRect(x: w - corner, y: 0, width: corner, height: corner), cursor: Self.cursor(for: .bottomRight))
+            // Top corners stay out of the close and return buttons' 30×30 squares.
+            addCursorRect(NSRect(x: 0, y: h - topClear, width: corner, height: topClear), cursor: Self.cursor(for: .topLeft))
+            addCursorRect(NSRect(x: 0, y: h - corner, width: topClear, height: corner - topClear), cursor: Self.cursor(for: .topLeft))
+            addCursorRect(NSRect(x: w - corner, y: h - topClear, width: corner, height: topClear), cursor: Self.cursor(for: .topRight))
+            addCursorRect(NSRect(x: w - topClear, y: h - corner, width: topClear, height: corner - topClear), cursor: Self.cursor(for: .topRight))
+
+            addCursorRect(NSRect(x: 0, y: corner, width: edge, height: h - corner * 2), cursor: Self.cursor(for: .left))
+            addCursorRect(NSRect(x: w - edge, y: corner, width: edge, height: h - corner * 2), cursor: Self.cursor(for: .right))
+            addCursorRect(NSRect(x: corner, y: 0, width: w - corner * 2, height: edge), cursor: Self.cursor(for: .bottom))
+            addCursorRect(NSRect(x: corner, y: h - edge, width: w - corner * 2, height: edge), cursor: Self.cursor(for: .top))
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -495,8 +684,20 @@ final class Float {
             stopGlide()
             grab = NSEvent.mouseLocation
             origin = window.frame
-            stretching = atCorner(convert(event.locationInWindow, from: nil))
+            resizing = Float.resizeHandle(at: convert(event.locationInWindow, from: nil), in: bounds)
+            keptAt = nil
+            if resizing == nil {
+                // Read once a drag, not on every step of it.
+                rooms = (Float.benchScreens.map { $0.map { ($0, $0) } }
+                    ?? NSScreen.screens.map { ($0.frame, $0.visibleFrame) })
+                    .map { (screen: $0.0, area: Float.room(frame: $0.0, visible: $0.1)) }
+            }
         }
+
+        /// The screens a drag can take the window to, read as it starts.
+        private var rooms: [(screen: NSRect, area: NSRect)] = []
+        /// Where the drag keeps the window, short of how far it is stretched.
+        private var keptAt: NSPoint?
 
         override func mouseDragged(with event: NSEvent) {
             guard let window, !ignoringDrag else { return }
@@ -504,11 +705,51 @@ final class Float {
             let dx = now.x - grab.x
             let dy = now.y - grab.y
 
-            guard stretching else {
-                window.setFrameOrigin(NSPoint(x: origin.minX + dx, y: origin.minY + dy))
+            guard let handle = resizing else {
+                let moved = origin.offsetBy(dx: dx, dy: dy)
+                // The screen the pointer is on holds it, so it follows the
+                // pointer from one display to the next.
+                let middle = NSPoint(x: window.frame.midX, y: window.frame.midY)
+                guard let room = rooms.first(where: { NSMouseInRect(now, $0.screen, false) })
+                        ?? rooms.first(where: { $0.screen.contains(middle) }) else {
+                    window.setFrameOrigin(moved.origin)
+                    return
+                }
+                let spot = Float.kept(moved, in: room.area)
+                keptAt = spot
+                window.setFrameOrigin(NSPoint(
+                    x: spot.x + Float.stretch(moved.minX - spot.x),
+                    y: spot.y + Float.stretch(moved.minY - spot.y)
+                ))
                 return
             }
-            resize(to: origin.width + dx, from: origin)
+            let maxWidth = (area?.width ?? NSScreen.main?.visibleFrame.width ?? 1600) * 0.85
+            let frame = Float.resizedFrame(
+                from: origin,
+                by: CGVector(dx: dx, dy: dy),
+                handle: handle,
+                minWidth: window.minSize.width,
+                maxWidth: maxWidth
+            )
+            // Not display: true — asking for an immediate redraw on every step
+            // is what makes a live resize stutter.
+            window.setFrame(frame, display: false)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard resizing != nil else {
+                // Let go stretched past an edge: it springs back in, a
+                // little past where it stays, and settles.
+                if let spot = keptAt, let window, window.frame.origin != spot {
+                    glide(to: spot, bouncing: true)
+                }
+                keptAt = nil
+                return
+            }
+            resizing = nil
+            if let window, tuckedFrom == nil, docked == nil {
+                Float.remembered = window.frame
+            }
         }
 
         /// Two fingers on the trackpad move the window. There is nothing to
@@ -706,6 +947,7 @@ final class Float {
             guard let window, let area else { return }
             dockedFrom = origin ?? window.frame.origin
             docked = side
+            window.invalidateCursorRects(for: self)
             glide(to: Float.docked(window.frame, right: side == .right, in: area, sliver: Controls.sliver))
         }
 
@@ -714,6 +956,7 @@ final class Float {
             let back = dockedFrom ?? window.frame.origin
             docked = nil
             dockedFrom = nil
+            window.invalidateCursorRects(for: self)
             glide(to: back, bouncing: true)
         }
 
@@ -842,6 +1085,70 @@ final class Float {
             )
         }
 
+        /// The frame before it was tucked, so closing remembers that size,
+        /// and a click on the button brings it back.
+        private(set) var tuckedFrom: NSRect?
+        private var tuckedMin: NSSize?
+
+        /// The minimize button, when Settings has it on. Off, and already
+        /// tucked: it comes back out, and the button goes.
+        func offerMinimize(_ on: Bool) {
+            tuck.isHidden = !on
+            if !on, tuckedFrom != nil { untuck() }
+        }
+
+        /// For the bench, which has no pointer: the button's own action.
+        func benchMinimize() {
+            offerMinimize(true)
+            pressedMinimize()
+        }
+
+        private func tuckAway() {
+            guard let window, tuckedFrom == nil, window.frame.width > 230 else { return }
+            tuckedFrom = window.frame
+            tuckedMin = window.minSize
+            let wide: CGFloat = 220
+            let tall = wide * window.frame.height / max(window.frame.width, 1)
+            window.minSize = NSSize(width: wide, height: tall)
+            var target = NSRect(x: window.frame.maxX - wide, y: window.frame.minY, width: wide, height: tall)
+            if let area {
+                target.origin.x = min(max(area.minX, target.minX), area.maxX - wide)
+                target.origin.y = min(max(area.minY, target.minY), area.maxY - tall)
+            }
+            tuck.image = glyph("plus", 11)
+            hideTransport(true)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Motion.reduced ? 0 : 0.18
+                window.animator().setFrame(target, display: false)
+            }
+        }
+
+        private func untuck() {
+            guard let window, let home = tuckedFrom else { return }
+            let min = tuckedMin ?? NSSize(width: 260, height: 146)
+            tuckedFrom = nil
+            tuckedMin = nil
+            tuck.image = glyph("minus", 11)
+            hideTransport(false)
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = Motion.reduced ? 0 : 0.18
+                window.animator().setFrame(home, display: false)
+            }, completionHandler: {
+                window.minSize = min
+            })
+        }
+
+        private func hideTransport(_ hide: Bool) {
+            rewind.isHidden = hide
+            pause.isHidden = hide
+            forward.isHidden = hide
+            line.isHidden = hide
+        }
+
+        @objc private func pressedMinimize() {
+            if tuckedFrom != nil { untuck() } else { tuckAway() }
+        }
+
         @objc private func pressedClose() { onClose?() }
         @objc private func pressedReturn() { onReturn?() }
         @objc private func pressedRewind() { onSkip?(-15) }
@@ -869,11 +1176,13 @@ final class Float {
     }
 }
 
-/// Sites with a player worth following into the little window.
+/// Sites people go to to watch, where the site card offers Don't Float
+/// Videos Here even before anything plays (SiteCard's `grounded`).
 ///
-/// Anywhere else, a playing video is as likely to be a background as a film,
-/// and the difference isn't something a script can tell from the outside. So
-/// the list is of places people go to watch, and the shortcut covers the rest.
+/// It no longer decides what floats on its own: Isolate.real does, on any
+/// site, by the video itself (heard, big enough, longer than a loop, not a
+/// preview). Only these sites' videos floated before, and Video.js, Plyr or
+/// a broadcaster's own player stayed in their tab (idea 1248).
 enum Players {
     /// A host suffix, and for a few shops that also stream, the path that
     /// separates the film from the product page.
@@ -1044,6 +1353,104 @@ final class Settling {
 }
 
 enum Isolate {
+    /// The videos WebKit paused itself as the page went out of sight, for
+    /// `on` and NativePiP to take for playing. WebKit pauses a silent video
+    /// the moment nobody can see its page, and plays it again once somebody
+    /// can. Another desktop hides the window at once, and by the time Search
+    /// hears it has been left (Browser.appLeft) a muted video is paused, so
+    /// nothing floated; another app leaves the window on screen and the
+    /// video playing. Taken out all the same, it plays again in the little
+    /// window, or in picture in picture. One paused while the page could be
+    /// seen was paused by hand, and stays where it is.
+    static let watch = """
+    (function () {
+      if (window.__officeFloatUnseen) return;
+      var stopped = new WeakSet();
+      document.addEventListener('pause', function (e) {
+        if (e.isTrusted && document.visibilityState === 'hidden') stopped.add(e.target);
+      }, true);
+      // Seen again: WebKit has played its own again by now, and one still
+      // paused was paused by hand while out of sight, with the media keys.
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') stopped = new WeakSet();
+      }, true);
+      window.__officeFloatUnseen = function (v) { return v.paused && stopped.has(v); };
+      // The videos heard playing, for `real`: one muted since still counts.
+      var heard = new WeakSet();
+      function listen(e) {
+        var v = e.target;
+        if (v && v.tagName === 'VIDEO' && !v.paused && !v.muted && v.volume > 0) heard.add(v);
+      }
+      ['play', 'playing', 'volumechange'].forEach(function (name) {
+        document.addEventListener(name, listen, true);
+      });
+      window.__officeFloatHeard = function (v) { return heard.has(v) || (!v.muted && v.volume > 0); };
+    })();
+    """
+
+    /// Which videos float out on their own, set just before `on` looks
+    /// (Browser.lift, NativePiP.script): one somebody is watching, and not
+    /// whatever else plays on the page. YouTube's home page plays a muted
+    /// preview of the thumbnail under the pointer, and leaving the tab
+    /// floated that, then a black window once the preview ended (idea 923).
+    /// As Safari (main content: audio, about 400×300 or more) and Chrome or
+    /// Arc (audible in the last two seconds, unmuted) ask: heard, now or
+    /// earlier and muted since by hand; big enough to be watched; longer
+    /// than a loop; and not a preview in a link or a thumbnail. ⇧⌘P sets
+    /// nothing and still lifts any video playing.
+    static let real = """
+    window.__officeFloatOnly = function (v) {
+      var heard = window.__officeFloatHeard ? window.__officeFloatHeard(v) : (!v.muted && v.volume > 0);
+      if (!heard) return false;
+      if (isFinite(v.duration) && v.duration > 0 && v.duration < 10) return false;
+      var b = v.getBoundingClientRect();
+      if (v.videoWidth > 0 && b.width > 0 && b.height > 0 && b.width * b.height < 320 * 180) return false;
+      for (var up = v; up && up !== document.body && up !== document.documentElement; up = up.parentElement) {
+        if (up !== v && up.tagName === 'A' && up.hasAttribute('href')) return false;
+        var name = up.tagName + ' ' + (up.id || '') + ' ' + (typeof up.className === 'string' ? up.className : '');
+        if (/(^|[\\s_-])(preview|thumbnail)(?=$|[\\s_-])/i.test(name) || /(^|[\\s_-])(preview|thumbnail)[A-Z]/.test(name)) return false;
+      }
+      return true;
+    };
+    """
+
+    /// `on`, for a video floating out on its own: only one of the `real`.
+    static let quietly = real + on
+
+    /// Whether the floated video has gone: taken out of the page, emptied
+    /// of its source, hidden with its player, or ended a while ago with
+    /// nothing after it. YouTube's preview ended and went, and the window
+    /// held the page's black (idea 923). A second's grace for a player
+    /// swapping one video for the next (Isolate.on puts the mark back), and
+    /// ten after an end, for a player's "up next" to begin.
+    static let gone = """
+    (function () {
+      if (!document.documentElement.classList.contains('office-floating')) {
+        window.__officeFloatGone = null;
+        return false;
+      }
+      var art = !!window.__officeFloatArt;
+      function shows(v) {
+        return v.isConnected && !v.error && (v.currentSrc || v.srcObject) && v.readyState > 0
+          && (art || v.getClientRects().length > 0);
+      }
+      var v = document.querySelector('video[data-office-float]'), why = null;
+      if (!v || !shows(v)) why = 'gone';
+      else if (v.ended) why = 'ended';
+      if (why) {
+        var all = document.querySelectorAll('video');
+        for (var i = 0; i < all.length; i++) {
+          var one = all[i];
+          if (one !== v && !one.paused && !one.ended && one.readyState >= 2 && shows(one)) { why = null; break; }
+        }
+      }
+      var was = window.__officeFloatGone;
+      if (!why) { window.__officeFloatGone = null; return false; }
+      if (!was || was.why !== why) { window.__officeFloatGone = { why: why, since: Date.now() }; return false; }
+      return Date.now() - was.since >= (why === 'ended' ? 10000 : 1000);
+    })();
+    """
+
     /// Everything but the video, out of the way. Visibility is inherited, so
     /// hiding the body and turning it back on for the video alone leaves the
     /// player's own machinery running untouched — which is what keeps the
@@ -1051,25 +1458,74 @@ enum Isolate {
     static let on = """
     (function () {
       var videos = document.querySelectorAll('video');
-      var best = null, area = 0;
+      var unseen = window.__officeFloatUnseen || function () { return false; };
+      // Floating out on its own, only a video somebody watches (see real).
+      var only = window.__officeFloatOnly;
+      window.__officeFloatOnly = null;
+      // A video with a picture to show, before one without: YouTube Music
+      // plays a song through a video that is hidden, or has no picture at
+      // all, and shows the album's cover beside it. Floated as a video, the
+      // window showed whatever of the player was left, its buttons and tabs.
+      function pictured(v) {
+        var b = v.getBoundingClientRect();
+        return v.videoWidth > 0 && v.videoHeight > 0 && b.width > 0 && b.height > 0;
+      }
+      var best = null, area = 0, blind = null, most = 0;
       for (var i = 0; i < videos.length; i++) {
         var v = videos[i];
-        if (v.paused || v.ended || v.readyState < 2) continue;
+        if ((v.paused && !unseen(v)) || v.ended || v.readyState < 2) continue;
+        if (only && !only(v)) continue;
         var box = v.getBoundingClientRect();
-        if (box.width * box.height >= area) { area = box.width * box.height; best = v; }
+        if (!pictured(v)) {
+          if (box.width * box.height >= most) { most = box.width * box.height; blind = v; }
+        } else if (box.width * box.height >= area) { area = box.width * box.height; best = v; }
+      }
+      // Such a song floats as its cover: the one the page gives the system
+      // for Now Playing, or else the largest picture in its player. With
+      // neither there is nothing to show, and nothing floats.
+      var art = document.getElementById('office-float-art');
+      if (art) art.remove();
+      window.__officeFloatArt = null;
+      if (!best && blind) {
+        var cover = coverOf(blind);
+        if (!cover) return 'none';
+        best = blind;
+        art = document.createElement('img');
+        art.id = 'office-float-art';
+        art.alt = '';
+        art.src = cover;
+        document.body.appendChild(art);
+        window.__officeFloatArt = function () {
+          var now = coverOf(best);
+          if (now && art.getAttribute('src') !== now) art.src = now;
+        };
+      }
+      function coverOf(v) {
+        try {
+          var meta = navigator.mediaSession && navigator.mediaSession.metadata;
+          var list = meta && meta.artwork ? Array.prototype.slice.call(meta.artwork) : [];
+          var pick = null, side = -1;
+          for (var a = 0; a < list.length; a++) {
+            var n = parseInt(String(list[a].sizes || '0').split('x')[0], 10) || 0;
+            if (list[a].src && n > side) { side = n; pick = list[a].src; }
+          }
+          if (pick) return pick;
+        } catch (e) {}
+        for (var up = v.parentElement; up && up !== document.body && up !== document.documentElement; up = up.parentElement) {
+          var found = null, big = 64 * 64, imgs = up.querySelectorAll('img');
+          for (var k = 0; k < imgs.length; k++) {
+            var r = imgs[k].getBoundingClientRect(), s = getComputedStyle(imgs[k]);
+            if (!imgs[k].currentSrc || s.visibility !== 'visible' || s.opacity === '0') continue;
+            if (r.width * r.height >= big) { big = r.width * r.height; found = imgs[k].currentSrc; }
+          }
+          if (found) return found;
+        }
+        return null;
       }
       if (!best) return 'none';
 
-      // Where the video's picture is, for cutting it out of a picture of the
-      // page (Float.still): inside its box as `contain` fits it, which is
-      // how a video is drawn unless the page says otherwise.
-      var r = best.getBoundingClientRect(), pic = [r.left, r.top, r.width, r.height];
-      var vw = best.videoWidth, vh = best.videoHeight;
-      if (vw && vh && r.width && r.height && getComputedStyle(best).objectFit === 'contain') {
-        var fit = Math.min(r.width / vw, r.height / vh);
-        pic = [r.left + (r.width - vw * fit) / 2, r.top + (r.height - vh * fit) / 2, vw * fit, vh * fit];
-      }
-      // And where the video was in the page, at what size of page, for the
+      var r = best.getBoundingClientRect(), vw = best.videoWidth, vh = best.videoHeight;
+      // Where the video was in the page, at what size of page, for the
       // landing to wait for (see off). Not while the last float is still
       // landing: the page isn't as it was yet, and the place it is going
       // back to is the one kept from before. And whether Twitch's chat was
@@ -1105,10 +1561,21 @@ enum Isolate {
         sheet.id = 'office-float';
         (document.head || document.documentElement).appendChild(sheet);
       }
-      sheet.textContent = [
+      // The sheet, for the video laid out at `size` with its picture at
+      // `shown` in it: again each time the little window has been resized
+      // (see refit).
+      function dress(size, shown) { return [
         'html.office-floating, html.office-floating body {',
         'background:#000 !important; overflow:hidden !important; margin:0 !important}',
         'html.office-floating body > * { visibility:hidden !important }',
+        // And everything else, ancestors of the video aside: a part that
+        // makes itself visible again comes back whatever its ancestors say.
+        // YouTube Music's do — its top bar, side drawer, the page's content
+        // and the player bar at the foot, fixed and above the player — and
+        // floating a music video from a playlist, the little window showed
+        // them over the video, the player bar's buttons stacked (idea 933).
+        'html.office-floating body *:not([data-office-float]):not(:has([data-office-float])):not(#office-float-art)',
+        ':not(.player-timedtext):not(.player-timedtext *) { visibility:hidden !important }',
         'html.office-floating [data-office-float] {',
         'visibility:visible !important; position:fixed !important;',
         'left:0 !important; top:0 !important; right:0 !important; bottom:0 !important;',
@@ -1163,13 +1630,27 @@ enum Isolate {
         'filter:none !important; backdrop-filter:none !important; -webkit-backdrop-filter:none !important;',
         'perspective:none !important; contain:none !important; container-type:normal !important;',
         'will-change:auto !important; content-visibility:visible !important;',
+        // A transform on its way somewhere wins over all of this until it
+        // gets there: YouTube Music's player slides up over the page, and
+        // left before it had, or out of sight, where it never moves, the
+        // video was a window's height below the little window.
+        'transition:none !important; animation:none !important;',
         'clip-path:none !important; mask:none !important; -webkit-mask:none !important;',
         'opacity:1 !important}',
         // The player's own controls would sit under ours, and two sets of
         // buttons on one small window is one set too many.
         'html.office-floating [data-office-float]::-webkit-media-controls {',
-        'display:none !important}'
-      ].join('');
+        'display:none !important}',
+        // A song's cover, over the whole window and whatever is under it.
+        'html.office-floating #office-float-art {',
+        'visibility:visible !important; display:block !important; position:fixed !important;',
+        'left:0 !important; top:0 !important; width:100vw !important; height:100vh !important;',
+        'margin:0 !important; padding:0 !important; border:0 !important; background:#000 !important;',
+        'object-fit:contain !important; opacity:1 !important; transform:none !important;',
+        'z-index:2147483647 !important; pointer-events:none !important}',
+        'html:not(.office-floating) #office-float-art { display:none !important}'
+      ].join(''); }
+      sheet.textContent = dress(size, shown);
       document.documentElement.classList.add('office-floating');
 
       // The mark has to be defended.
@@ -1180,10 +1661,17 @@ enum Isolate {
       // turns pure black while still holding a perfectly live page. That is the
       // black rectangle, and it is not an orphaned window at all.
       //
-      // So the mark is put back on whatever is playing now, four times a
-      // second, for as long as the page is out.
+      // So the mark is put back on whatever is playing now, for as long as
+      // the page is out: when a video starts to play, within a quarter of a
+      // second of the page's elements changing or the mark being taken off
+      // (a player rebuilding itself does both), and every two seconds for a
+      // page that does neither. It was every quarter of a second whether
+      // anything had changed or not.
+      if (window.__officeFloatUnwatch) window.__officeFloatUnwatch();
       clearInterval(window.__officeFloatWatch);
-      window.__officeFloatWatch = setInterval(function () {
+      var remark = function () {
+        // The next song's cover, once the page has it.
+        if (window.__officeFloatArt) window.__officeFloatArt();
         if (document.querySelector('[data-office-float]')) return;
         var again = null, most = 0;
         var all = document.querySelectorAll('video');
@@ -1197,9 +1685,68 @@ enum Isolate {
           }
         }
         if (again) again.setAttribute('data-office-float', '');
-      }, 250);
+      };
+      var queued = null;
+      var changes = new MutationObserver(function () {
+        if (!queued) queued = setTimeout(function () { queued = null; remark(); }, 250);
+      });
+      changes.observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['data-office-float']
+      });
+      // Media events don't bubble: caught on the way down.
+      document.addEventListener('playing', remark, true);
+      window.__officeFloatWatch = setInterval(remark, 2000);
 
-      return { floating: true, picture: pic, page: [innerWidth, innerHeight] };
+      // Scaled, the video kept the size it had in its tab, and that is the
+      // size a player sees: hls.js, dash.js, Shaka and Bitmovin choose a
+      // stream's quality from the video's own size (clientWidth × the
+      // screen's scale) and measure it again on a resize or as a
+      // ResizeObserver says. F1 TV's dropped in a small window and stayed
+      // low with the window made nearly the screen's size (idea 1413). So
+      // once the window has kept still for a moment, the video is laid out
+      // at the size it is seen at, the scale back to 1, and the page told.
+      // Not on each step of a resize: every one would be a relayout, and
+      // the picture redrawn at the new size a moment after the rest.
+      var fitting = null;
+      var refit = function () {
+        clearTimeout(fitting);
+        fitting = setTimeout(function () {
+          fitting = null;
+          if (!document.documentElement.classList.contains('office-floating')) return;
+          if (!size[0] || !size[1] || !shown[0] || !shown[1] || !innerWidth || !innerHeight) return;
+          var by = Math.min(innerWidth / shown[0], innerHeight / shown[1]);
+          if (!(by > 0) || Math.abs(by - 1) * Math.max(size[0], size[1]) < 2) return;
+          size = [size[0] * by, size[1] * by];
+          shown = [shown[0] * by, shown[1] * by];
+          var now = document.getElementById('office-float');
+          if (now) now.textContent = dress(size, shown);
+          // Players that measure on the window's resize, measured before
+          // this: once more, at the new size.
+          dispatchEvent(new Event('resize'));
+        }, 400);
+      };
+      if (size[0] && size[1]) {
+        addEventListener('resize', refit);
+        refit();
+      }
+      window.__officeFloatUnwatch = function () {
+        changes.disconnect();
+        clearTimeout(queued);
+        clearTimeout(fitting);
+        removeEventListener('resize', refit);
+        document.removeEventListener('playing', remark, true);
+        window.__officeFloatUnwatch = null;
+      };
+
+      // Where the picture is once the rest of the page is out of the way,
+      // as large as it goes whole and in the middle, for cutting it out of a
+      // picture of the page taken then (Float.still, Browser.lift).
+      // A cover has no frame to cut out yet: the window's black until it is in.
+      if (window.__officeFloatArt) return { floating: true, page: [innerWidth, innerHeight] };
+      var whole = shown[0] && shown[1] ? shown : [vw, vh];
+      var by = Math.min(innerWidth / whole[0], innerHeight / whole[1]) || 0;
+      var alone = [(innerWidth - whole[0] * by) / 2, (innerHeight - whole[1] * by) / 2, whole[0] * by, whole[1] * by];
+      return { floating: true, alone: alone, page: [innerWidth, innerHeight] };
     })();
     """
 
@@ -1292,6 +1839,7 @@ enum Isolate {
         // Floated again in the meantime: that is the float's now.
         if (window.__officeFloatLanding !== landing) return;
         window.__officeFloatLanding = null;
+        if (window.__officeFloatUnwatch) window.__officeFloatUnwatch();
         clearInterval(window.__officeFloatWatch);
         window.__officeFloatWatch = null;
         root.classList.remove('office-floating');
@@ -1299,8 +1847,36 @@ enum Isolate {
         if (sheet) sheet.textContent = '';
         var video = document.querySelector('[data-office-float]');
         if (video) video.removeAttribute('data-office-float');
+        var art = document.getElementById('office-float-art');
+        if (art) art.remove();
+        window.__officeFloatArt = null;
         settle(video);
         reopen();
+        redraw(video);
+      }
+      // Put back while its tab wasn't in front (the little window closed
+      // from another tab), the video was sized to the tab again only as the
+      // tab came back, and WebKit went on drawing its picture at the little
+      // window's size, in the corner of the player, until something built
+      // it anew: full screen, or a reload. Taken out of the layout for a
+      // frame once its tab is in front, it is drawn at its own size.
+      function redraw(video) {
+        if (document.visibilityState !== 'hidden') return;
+        document.addEventListener('visibilitychange', function seen() {
+          if (document.visibilityState !== 'visible') return;
+          document.removeEventListener('visibilitychange', seen);
+          // Laid out at the tab's size first.
+          requestAnimationFrame(function () {
+            requestAnimationFrame(function () {
+              if (root.classList.contains('office-floating')) return;
+              var v = video && video.isConnected ? video : document.querySelector('video');
+              if (!v) return;
+              var shown = v.style.display;
+              v.style.display = 'none';
+              requestAnimationFrame(function () { v.style.display = shown; });
+            });
+          });
+        });
       }
       // Twitch, in its Studio mode, folds its chat away in a page as narrow as
       // the little window, and opens it again only when asked: back in its

@@ -267,8 +267,8 @@ enum ApplePasswordsError: Error, Equatable {
     case gone
 }
 
-/// One pairing's secrets, held in memory only. A new one per handshake;
-/// dropped with the connection.
+/// One pairing's secrets. A new one per handshake; dropped with the
+/// connection, or kept for the next Search while the keeper holds its helper.
 struct SRPClient {
     static let group = SRPNumber(hex: """
         FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B\
@@ -289,6 +289,16 @@ struct SRPClient {
     let tid: String
     private let a: SRPNumber
     let publicKey: SRPNumber
+
+    /// A pairing picked up again (AppleKeeper.swift): from here on only its
+    /// name goes on the wire, beside the secret kept with it; the numbers
+    /// that made it are gone and never needed again.
+    init(resuming tid: String, base64: Bool) {
+        self.base64 = base64
+        self.tid = tid
+        a = SRPNumber(0)
+        publicKey = SRPNumber(1)
+    }
 
     /// `random` is for tests; a real pairing takes the system's.
     init(base64: Bool, random: (Int) -> [UInt8] = SRPClient.secureRandom) {
@@ -386,9 +396,21 @@ enum AppleCommand: Int {
     case handshake = 2
     case loginNames = 4
     case password = 5
+    case tabEvent = 8
     case passwordsDisabled = 9
     case reloginNeeded = 10
     case hello = 14
+    case codes = 16
+    case codeFilled = 17
+}
+
+/// A verification code the helper keeps for a site: whose it is and which
+/// site's, never the code. That is asked for on its own, once picked.
+struct AppleCode: Identifiable, Equatable, Hashable {
+    let user: String
+    /// The site the helper says it is for.
+    let domain: String
+    var id: String { "code\u{1}" + domain + "\u{1}" + user }
 }
 
 /// One account the helper knows for a site: the name only. Its password is
@@ -397,7 +419,26 @@ struct AppleLogin: Identifiable, Equatable, Hashable {
     let user: String
     /// The sites the helper keeps it for, as it says.
     let sites: [String]
+    /// The entry's own title in the Passwords app, when the helper gives one.
+    var title: String? = nil
     var id: String { "apple\u{1}" + user }
+
+    /// The row's second line under a sign-in box (idea 1206): the entry's
+    /// title, else the site it is kept for, as a keychain row shows its
+    /// host, then where it comes from. Every row read "Apple Passwords"
+    /// alone before, so two accounts were told apart by name only.
+    var detail: String {
+        let named = title.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
+            ?? sites.lazy.map(AppleLogin.site).first { !$0.isEmpty }
+        return named.map { "\($0) · Apple Passwords" } ?? "Apple Passwords"
+    }
+
+    /// A site as the helper names it, by its host when it is an address.
+    private static func site(_ text: String) -> String {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains("://"), let host = URL(string: text)?.host(), !host.isEmpty { return host }
+        return text
+    }
 }
 
 enum AppleMessages {
@@ -418,6 +459,13 @@ enum AppleMessages {
     static func hello() -> [String: Any] { ["cmd": AppleCommand.hello.rawValue] }
 
     static func end() -> [String: Any] { ["cmd": AppleCommand.end.rawValue] }
+
+    /// A tab came to the front: what Apple's extension tells the helper on
+    /// every tab switch and window focus, unsealed, its answer ignored.
+    /// Nothing about the page goes with it.
+    static func tabEvent(tab: Int) -> [String: Any] {
+        ["cmd": AppleCommand.tabEvent.rawValue, "tabId": tab, "event": 1]
+    }
 
     /// The opening of a pairing: the helper puts its code on screen.
     static func start(_ client: SRPClient) -> [String: Any] {
@@ -449,6 +497,25 @@ enum AppleMessages {
     static func password(user: String, host: String, tab: Int, client: SRPClient, key: SymmetricKey) throws -> [String: Any] {
         try ask(.password, query: "CmdGetPassword4LoginName", body: ["ACT": 2, "URL": host, "USR": user],
                 host: host, tab: tab, client: client, key: key)
+    }
+
+    /// Which verification codes are kept for a site. The helper reads the
+    /// page's address and the action: 5 lists them without the codes, and
+    /// asks nothing of you.
+    static func codes(host: String, tab: Int, client: SRPClient, key: SymmetricKey) throws -> [String: Any] {
+        try ask(.codes, query: "CmdGetOneTimeCodes", body: codeQuestion(action: 5, host: host),
+                host: host, tab: tab, client: client, key: key)
+    }
+
+    /// The codes themselves, for the one you picked: 2, under the command
+    /// that puts up the Mac's own prompt first.
+    static func code(host: String, tab: Int, client: SRPClient, key: SymmetricKey) throws -> [String: Any] {
+        try ask(.codeFilled, query: "CmdDidFillOneTimeCode", body: codeQuestion(action: 2, host: host),
+                host: host, tab: tab, client: client, key: key)
+    }
+
+    private static func codeQuestion(action: Int, host: String) -> [String: Any] {
+        ["ACT": action, "TYPE": "oneTimeCodes", "frameURLs": ["https://\(host)/"]]
     }
 
     // Reading.
@@ -522,10 +589,28 @@ enum AppleMessages {
         return answer
     }
 
-    /// The entries of an answer: under "Entries", or as Entry_0, Entry_1…
+    /// The entries of an answer: under "Entries", or as Entry_0, Entry_1…,
+    /// in the helper's order, counted as numbers (Entry_10 after Entry_9).
     private static func entries(_ answer: [String: Any]) -> [[String: Any]] {
         if let list = answer["Entries"] as? [[String: Any]] { return list }
-        return answer.keys.filter { $0.hasPrefix("Entry_") }.sorted().compactMap { answer[$0] as? [String: Any] }
+        return answer.keys.compactMap { key in key.hasPrefix("Entry_") ? Int(key.dropFirst(6)).map { ($0, key) } : nil }
+            .sorted { $0.0 < $1.0 }.compactMap { answer[$0.1] as? [String: Any] }
+    }
+
+    /// The sites an entry is kept for, as the helper says: its `sites`, or,
+    /// with none listed, its `highLevelDomain` (the registrable domain the
+    /// Passwords app files it under, which the helper sends beside them).
+    /// `sites` lists only where an account was used; an entry whose list
+    /// came back empty was dropped by every filter (`belongs`) though the
+    /// helper had answered for this very site. The domain reaches as far as
+    /// `wide` does already (a host sharing it), and no further: a box that
+    /// only might be a sign-in's still needs the host itself.
+    static func sites(of entry: [String: Any]) -> [String] {
+        let listed = entry["sites"] as? [String] ?? []
+        guard !listed.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
+              let domain = (entry["highLevelDomain"] as? String)?.trimmingCharacters(in: .whitespaces), !domain.isEmpty
+        else { return listed }
+        return [domain]
     }
 
     /// Names only. The helper's marker for a site you told never to save is
@@ -535,7 +620,8 @@ enum AppleMessages {
         case 0:
             return entries(answer).compactMap { entry in
                 guard let user = entry["USR"] as? String, user != "Passwords not saved" else { return nil }
-                return AppleLogin(user: user, sites: entry["sites"] as? [String] ?? [])
+                let title = (entry["title"] as? String) ?? (entry["customTitle"] as? String)
+                return AppleLogin(user: user, sites: sites(of: entry), title: title)
             }
         case 3: return []
         case let status: throw ApplePasswordsError.status(status ?? -1)
@@ -550,7 +636,41 @@ enum AppleMessages {
                 guard let name = entry["USR"] as? String, name == user,
                       let password = entry["PWD"] as? String, !password.isEmpty, password != "Not Included"
                 else { continue }
-                return (name, password, entry["sites"] as? [String] ?? [])
+                return (name, password, sites(of: entry))
+            }
+            return nil
+        case 3: return nil
+        case let status: throw ApplePasswordsError.status(status ?? -1)
+        }
+    }
+
+    /// Accounts with a verification code in the Passwords app. A code that
+    /// came by message (it has a guid, or says another source) is the Mac's
+    /// to deliver and isn't one of these.
+    private static func kept(_ entry: [String: Any]) -> AppleCode? {
+        guard let user = entry["username"] as? String, let domain = entry["domain"] as? String, !domain.isEmpty,
+              (entry["guid"] as? String ?? "").isEmpty, (entry["source"] as? String ?? "totp") == "totp"
+        else { return nil }
+        return AppleCode(user: user, domain: domain)
+    }
+
+    /// Whose codes there are, whatever else the answer came with.
+    static func readCodes(_ answer: [String: Any]) throws -> [AppleCode] {
+        switch int(answer["STATUS"]) {
+        case 0: return entries(answer).compactMap(kept)
+        case 3: return []
+        case let status: throw ApplePasswordsError.status(status ?? -1)
+        }
+    }
+
+    /// The one code asked for, or nothing. Only what could be a code goes
+    /// any further: it is on its way into a page.
+    static func readCode(_ answer: [String: Any], for wanted: AppleCode) throws -> String? {
+        switch int(answer["STATUS"]) {
+        case 0:
+            for entry in entries(answer) where kept(entry) == wanted {
+                let code = (entry["code"] as? String ?? "").filter { !$0.isWhitespace }
+                if (4...12).contains(code.count), code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) { return code }
             }
             return nil
         case 3: return nil
