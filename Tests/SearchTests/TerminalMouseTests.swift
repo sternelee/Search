@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Search
 
@@ -185,5 +186,68 @@ final class TerminalMouseTests: XCTestCase {
         )
         XCTAssertEqual(before.column, 0, "the room around the grid is the first pixel, not the one before it")
         XCTAssertEqual(before.row, 0)
+    }
+
+    /// A wheel's scrollingDeltaY is already in lines and a trackpad's is in
+    /// points (hasPreciseScrollingDeltas): a notch used to be divided by the
+    /// cell's height and come out as a fourteenth of a line, so the wheel
+    /// scrolled nothing — and a program that had asked for the mouse was
+    /// sent no wheel report at all. Points are banked until they make a
+    /// line, and what was banked one way is not owed the other.
+    func testAWheelNotchIsALineAndATrackpadsPointsAreBanked() {
+        func wheel(_ notches: Int32) -> NSEvent {
+            let cg = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                             wheel1: notches, wheel2: 0, wheel3: 0)!
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+            return NSEvent(cgEvent: cg)!
+        }
+        func trackpad(_ points: Int32) -> NSEvent {
+            let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                             wheel1: points, wheel2: 0, wheel3: 0)!
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            return NSEvent(cgEvent: cg)!
+        }
+        var owed: CGFloat = 0
+        XCTAssertEqual(TerminalView.lines(of: wheel(1), cell: 14, owed: &owed), 1, "one notch is one line")
+        XCTAssertEqual(owed, 0)
+        XCTAssertEqual(TerminalView.lines(of: wheel(-3), cell: 14, owed: &owed), -3, "three notches the other way")
+        XCTAssertEqual(TerminalView.lines(of: trackpad(7), cell: 14, owed: &owed), 0, "seven points is not a line yet")
+        XCTAssertEqual(owed, 7)
+        XCTAssertEqual(TerminalView.lines(of: trackpad(7), cell: 14, owed: &owed), 1, "the second seven makes one")
+        XCTAssertEqual(owed, 0)
+        XCTAssertEqual(TerminalView.lines(of: trackpad(-7), cell: 14, owed: &owed), 0, "the other way, nothing banked")
+        XCTAssertEqual(owed, -7)
+        XCTAssertEqual(TerminalView.lines(of: trackpad(-7), cell: 14, owed: &owed), -1, "and a line down")
+    }
+
+    /// One wheel notch moves the view one line. It used to be divided by
+    /// the cell's height — a fourteenth of a line — so a notch moved
+    /// nothing at all, and a program that had asked for the mouse was sent
+    /// no wheel report either.
+    @MainActor
+    func testOneWheelNotchLiftsTheViewOneLine() throws {
+        _ = NSApplication.shared
+        let terminal = Terminal(command: TerminalCommand(argv: ["/bin/zsh", "-f", "-c", "printf 'a\\nb\\nc\\n'; sleep 3"]))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let view = TerminalView(terminal: terminal)
+        window.contentView = view
+        window.orderFrontRegardless()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        defer { window.orderOut(nil) }
+
+        func wheel(_ notches: Int32) -> NSEvent {
+            let cg = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                             wheel1: notches, wheel2: 0, wheel3: 0)!
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+            return NSEvent(cgEvent: cg)!
+        }
+        view.lift = 40
+        view.scrollWheel(with: wheel(1))
+        XCTAssertEqual(view.lift, 41, "one notch is one line up")
+        view.scrollWheel(with: wheel(-1))
+        XCTAssertEqual(view.lift, 40, "and one back down")
+        view.scrollWheel(with: wheel(-50))
+        XCTAssertEqual(view.lift, 0, "never past the live screen")
     }
 }

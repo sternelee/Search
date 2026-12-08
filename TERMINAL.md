@@ -277,7 +277,7 @@ Metalterm 的输入坞（底部 dock）当时按 3.1 的旧边界**不学**，�
 1. **帧节奏**（`TerminalPacer`）：display link、理由集、停表；`Damage` 加 `moved`（光标移动/换行/回车/退格/tab/DECSC/DECRC/DECTCEM/DECSCNM 都置起）；`onDraw` 签名从 `(Screen, Damage)` 改成 `(Damage, Modes)`。**修掉了三个正在生效的 bug**：损伤算了却扔掉、光标移动完全不出帧、闪烁定时器永不停止。
 2. **损伤驱动的格子缓存**（`TerminalCells`）：3 槽环 + `owed`、memmove 滚动、`look()` 免拷贝取景。**每帧两遍 `scene()` 拷贝没了**。
 3. **异步字形图集**（`TerminalAtlas`）：整数键、reserve-then-fill、blit 同 buffer、`generation` 换代。**`waitUntilCompleted()` 和同步光栅化没了**，`refont` 漏 `next` 的图集泄漏也一并修掉。
-4. **输入与交互修正**：鼠标上报（1000/1002/1003 × 四种编码，Option 强制切回选区）、DECCKM/DECKPAM（**方向键在 vim/less 里以前发的是错的形式**）、焦点上报 1004、同步输出 2026、DECRQM、G2/G3。
+4. **输入与交互修正**：鼠标上报（1000/1002/1003 × 四种编码；**Option 或 ⇧ 强制切回选区**，⇧ 是 iTerm2/Terminal.app 的习惯；**双击选词、三击选行**，松开即复制；**滚轮一格 = 一行**——`scrollingDeltaY` 对滚轮是行、对触控板是点（`hasPreciseScrollingDeltas`），点数攒够一行才滚）、DECCKM/DECKPAM（**方向键在 vim/less 里以前发的是错的形式**）、焦点上报 1004、同步输出 2026、DECRQM、G2/G3。
 5. **终端能力扩展**：OSC 8 超链接（惰性旁表，`Cell` 只多一个 `UInt16`）、OSC 52（写允许、读拒绝）、OSC 12/112、OSC 133 命令块跳转（`⌘↑`/`⌘↓`）。
 6. **设置项**：`terminal.font/size/theme/cursor/blinks/padding/shell/directory/scrollback/mouse/clipboard/links/sync`，沿用 `Prefs` 的 `didSet` → `terminalLookChanged()` → 镜像到 `TerminalLook` 的老路。
 7. **查找面板与光标动效**（`TerminalField` + `TerminalFind` + `TerminalLook.findPlace`）：`rea`/`nm`/`objdump` 反汇编 Metalterm v0.2.1，`Cursor` 四条闭式曲线逐常数核准后落在 ⌘F（见 3.8）；网页侧胶囊同腿。

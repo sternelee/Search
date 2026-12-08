@@ -1014,6 +1014,23 @@ final class TerminalView: NSView, NSTextInputClient {
         return (min(at.column, sized.width - 1), min(at.row, sized.height - 1))
     }
 
+    /// What a double-click at a square picks: the word running through it —
+    /// the squares either side that are not blanks — or, asked for a whole
+    /// one, the row it is on. Nil on a blank: there is no word in spaces.
+    private func word(at spot: (column: Int, row: Int), whole: Bool) -> ((Int, Int), (Int, Int))? {
+        guard let scene = terminal.scene(scroll: lift),
+              spot.row >= 0, spot.row < scene.lines.count else { return nil }
+        let line = scene.lines[spot.row]
+        guard !line.cells.isEmpty else { return nil }
+        if whole { return ((0, spot.row), (line.cells.count - 1, spot.row)) }
+        let column = min(max(spot.column, 0), line.cells.count - 1)
+        guard !line.cells[column].char.isWhitespace else { return nil }
+        var from = column, till = column
+        while from > 0, !line.cells[from - 1].char.isWhitespace { from -= 1 }
+        while till < line.cells.count - 1, !line.cells[till + 1].char.isWhitespace { till += 1 }
+        return ((from, spot.row), (till, spot.row))
+    }
+
     /// A point as the frame counts it. This view is not flipped, so its own
     /// y runs up from the bottom — AppKit's way — and the frame's rows run
     /// down from the top, which is where the renderer draws row 0.
@@ -1039,12 +1056,33 @@ final class TerminalView: NSView, NSTextInputClient {
     }
 
     // A program that asked for the mouse gets the mouse, and one that did
-    // not gets the selection. Option is the way back: a program can turn
-    // mouse reporting on and then sit there swallowing every click — vim
-    // and tmux both do — and without a key to override it there is no way
-    // left to copy anything out of such a terminal.
+    // not gets the selection. Option and ⇧ are the way back: a program can
+    // turn mouse reporting on and then sit there swallowing every click —
+    // vim and tmux both do — and without a key to override it there is no
+    // way left to copy anything out of such a terminal. ⇧ is the one every
+    // other terminal takes for "not the program, me" (iTerm2, Terminal.app),
+    // so a hand that has never read a manual reaches for it first.
     private func taken(_ event: NSEvent) -> Bool {
-        TerminalLook.takesMouse && modes.mouse != .off && !event.modifierFlags.contains(.option)
+        let escape = event.modifierFlags.contains(.option) || event.modifierFlags.contains(.shift)
+        return TerminalLook.takesMouse && modes.mouse != .off && !escape
+    }
+
+    /// How many whole lines a scroll event is worth, keeping what is left
+    /// over in `owed` for the next one. A trackpad's scrollingDeltaY is in
+    /// points and a wheel's is in lines (hasPreciseScrollingDeltas), and
+    /// both were being divided by the cell's height alike — a wheel notch
+    /// came out as a fourteenth of a line and scrolled nothing, in the grid
+    /// and in the program it was reported to. Points are kept until they
+    /// make a line, so a slow trackpad scroll moves too. Out here, where a
+    /// test can reach it without a window.
+    nonisolated static func lines(of event: NSEvent, cell: CGFloat, owed: inout CGFloat) -> Int {
+        let points = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * cell
+        // The other way: what was banked one way is not owed the other.
+        if owed != 0, (points < 0) != (owed < 0) { owed = 0 }
+        owed += points
+        let whole = (owed / cell).rounded(.towardZero)
+        owed -= whole * cell
+        return Int(whole)
     }
 
     /// The button number the protocol counts in — see MouseReport, where
@@ -1085,6 +1123,10 @@ final class TerminalView: NSView, NSTextInputClient {
     /// every pass over the terminal, and a terminal nobody is pointing
     /// into has no use for one.
     private var pointer: NSTrackingArea?
+    /// Scroll points not yet a whole line, kept for the next event: a
+    /// trackpad says a few points at a time, and a line is a dozen-odd of
+    /// them (see `lines(of:cell:owed:)`).
+    private var scrollOwed: CGFloat = 0
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1159,6 +1201,15 @@ final class TerminalView: NSView, NSTextInputClient {
             terminal.pour(report(number(of: event), at: at, event))
             return
         }
+        if event.clickCount > 1 {
+            // A second click picks the word under the pointer and a third
+            // its whole row — the way a word is picked out of any other
+            // terminal, and the only way to copy one without a drag.
+            anchor = spot
+            pick = word(at: spot, whole: event.clickCount > 2)
+            present()
+            return
+        }
         pick = nil
         anchor = spot
         present()
@@ -1199,7 +1250,7 @@ final class TerminalView: NSView, NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        let lines = event.scrollingDeltaY / (paint?.cell.height ?? 13)
+        let lines = Self.lines(of: event, cell: paint?.cell.height ?? 13, owed: &scrollOwed)
         guard lines != 0 else { return }
         if taken(event), let spot = heard(of: convert(event.locationInWindow, from: nil)) {
             // A trackpad's momentum arrives as a great many events, and
@@ -1209,14 +1260,14 @@ final class TerminalView: NSView, NSTextInputClient {
             // meant to scroll a dozen. Capped, and the cap is what the
             // rest of the flick is worth.
             let up = event.scrollingDeltaY > 0
-            for _ in 0..<min(Int(abs(lines).rounded()), 3) {
+            for _ in 0..<min(abs(lines), 3) {
                 terminal.pour(reportWheel(up: up, at: spot, event))
             }
             return
         }
         // A swipe toward the start of the scrollback lifts the view up
         // out of it; one toward the end settles it back at the bottom.
-        lift = min(max(lift + Int(lines.rounded()), 0), 10_000)
+        lift = min(max(lift + lines, 0), 10_000)
         pick = nil
         present()
     }
