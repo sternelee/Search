@@ -69,6 +69,11 @@ struct Page: View {
             if let page = tab.page, let browser {
                 InternalPageView(browser: browser, tab: tab, page: page, corner: corner, squareTop: squareTop)
             }
+            if let document = tab.markdown {
+                LocalMarkdownView(tab: tab, document: document)
+                    .id(ObjectIdentifier(document))
+                    .clipShape(Metrics.cardOutline(corner, squareTop: squareTop))
+            }
 
             // In a stack of its own, so that going to another tab takes the
             // picture off at once: the stage is one Page from tab to tab
@@ -117,6 +122,26 @@ struct Page: View {
                     .transition(.opacity)
             }
 
+            if tab.away {
+                // Its page went to another window, picked there (see
+                // Twins.takeLivePage): the picture of it dimmed, and a way to
+                // have it back. Anywhere on it does, as the button does.
+                VStack(spacing: 10) {
+                    Text("Showing in another window")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Palette.ink)
+                    Button("Bring here") { browser?.select(tab, taking: true) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.muted)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Palette.ground.opacity(tab.cover == nil ? 1 : 0.75))
+                .contentShape(Rectangle())
+                .onTapGesture { browser?.select(tab, taking: true) }
+                .transition(.opacity)
+            }
+
             if let failure = tab.failure {
                 Trouble(message: failure) { tab.reload() }
                     .transition(.opacity)
@@ -127,6 +152,7 @@ struct Page: View {
         .animation(Motion.quick, value: tab.page?.kind)
         .animation(Motion.quick, value: tab.failure)
         .animation(Motion.quick, value: tab.floating)
+        .animation(Motion.quick, value: tab.away)
         .animation(Motion.quick, value: tab.reader)
         .animation(Motion.timed(.easeOut(duration: 0.2)), value: tab.cover == nil)
     }
@@ -299,6 +325,10 @@ private struct HistoryList: View {
 struct WebStage: NSViewRepresentable {
     let page: NSView?
     var corner: CGFloat = 0
+    /// How far the page's top lies under a line drawn over it (LittleView),
+    /// which WebKit keeps the page's start out from under. Set by every
+    /// stage that shows the page, so one that has none (0) takes it back off.
+    var top: CGFloat = 0
 
     // The hosted page's previous bounds are not an ideal size for this layout.
     // Accept the offered room so a window can shrink around its browser chrome.
@@ -313,6 +343,9 @@ struct WebStage: NSViewRepresentable {
     func updateNSView(_ view: StageView, context: Context) {
         view.corner = corner
         view.show(page)
+        if #available(macOS 26, *), let web = page as? WKWebView, web.obscuredContentInsets.top != top {
+            web.obscuredContentInsets = NSEdgeInsets(top: top, left: 0, bottom: 0, right: 0)
+        }
     }
 }
 
@@ -372,6 +405,14 @@ final class StageView: NSView {
     /// (see Tab.immersed). The tests' too.
     var chromeBack: (WKWebView) -> Void = { web in
         Browsers.all.lazy.flatMap(\.tabs).first { $0.built === web }?.immersed = false
+    }
+
+    /// Settings › Keep the window in use during full screen. Its own property for the tests.
+    var keepsWindow: () -> Bool = { Shared.prefs.keepsWindow }
+
+    /// How macOS is asked to go to the video's Space. Its own property for the tests, which can't go full screen.
+    var bringFront: (WKWebView) -> Void = { web in
+        web.window?.makeKeyAndOrderFront(nil)
     }
 
     /// Pages on a call — camera, microphone or screen in use — kept here
@@ -617,6 +658,9 @@ final class StageView: NSView {
     /// show and, with the column gone, nothing left to click. So the column
     /// stays whatever becomes of the video, and the page is taken back here
     /// once WebKit has let go of it, whenever that is.
+    /// With Settings › Keep the window in use during full screen on, choosing
+    /// the tab brings the video to the front and the page still comes back
+    /// here whenever WebKit lets go of it.
     private func bringHome() {
         homecoming = nil
         guard let web = stranded else { return }
@@ -648,9 +692,17 @@ final class StageView: NSView {
     /// from this window that the tab was chosen: from the video's own Space,
     /// a link it opened or a popup closing itself lands on the same tab, with
     /// the video still being watched, and it stays until it is left.
+    /// With the window kept in use, making the video's window key takes
+    /// macOS to its Space while the video stays full screen.
     private func release(_ web: WKWebView) {
+        let keepsWindow = self.keepsWindow()
+        guard !keepsWindow || web.fullscreenState == .inFullscreen else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.stranded === web else { return }
+            if keepsWindow {
+                if web.fullscreenState == .inFullscreen { self.bringFront(web) }
+                return
+            }
             self.chromeBack(web)
             if self.window?.isKeyWindow == true { self.endFullScreen(web) }
         }
@@ -1026,6 +1078,10 @@ struct DragStrip: NSViewRepresentable {
     /// has to press there, a field, a button, a link, text, takes the press
     /// itself, and the strip moves the window only over the rest (idea 928).
     var overPage = false
+    /// Whether a press-drag on the strip moves the window: not in the empty
+    /// column under the tabs with Settings' Move the window by its top
+    /// only (#2475).
+    var moves = true
     /// A right-click asked about by the bench (`columnmenu`), where there
     /// is no event: the strips answer the hit test as they would for one.
     @MainActor static var probingRightClick = false
@@ -1059,6 +1115,7 @@ struct DragStrip: NSViewRepresentable {
         view.onDoubleClick = onDoubleClick
         view.rightMenu = menu
         view.overPage = overPage
+        view.moves = moves
     }
 
     final class Strip: NSView {
@@ -1077,6 +1134,7 @@ struct DragStrip: NSViewRepresentable {
         var onDoubleClick: (() -> Void)?
         var rightMenu: (() -> NSMenu?)?
         var overPage = false { didSet { if !overPage { passing = [] } } }
+        var moves = true
 
         /// Where, in the window's coordinates, the page under the band has
         /// something of its own to press: the field, button, link or text the
@@ -1416,7 +1474,7 @@ struct DragStrip: NSViewRepresentable {
         /// Here the window is let go for the one drag, handed to the system's
         /// own window drag so it snaps and tiles as any window does.
         override func mouseDragged(with event: NSEvent) {
-            guard let window, let pressed, !moved else { return }
+            guard moves, let window, let pressed, !moved else { return }
             let dx = event.locationInWindow.x - pressed.locationInWindow.x
             let dy = event.locationInWindow.y - pressed.locationInWindow.y
             // A little slack, so a shaky click is still a click.
@@ -1592,9 +1650,15 @@ final class RestingLights: NSView {
     /// signs, even with the app in the background, and these drawn on top
     /// left grey circles over them, half covering what macOS drew (#1838,
     /// seen on Sequoia in every layout). They step aside while it is there.
+    ///
+    /// Where the pointer is comes from the screen's own reading, current
+    /// whichever app is in front, and from the enter and exit the tracking
+    /// area hands over: the window's own reading is the last event the app
+    /// had, which with the app behind can be from before the pointer came,
+    /// and the circles stayed over the lit buttons on Sequoia (#2484).
     override func draw(_ dirty: NSRect) {
-        let pointer = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
-        guard RestingLights.drawn(spots: spots, pointer: pointer) else { return }
+        let pointer = window.map { convert($0.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil) }
+        guard !over, RestingLights.drawn(spots: spots, pointer: pointer) else { return }
         Palette.NS.resting.setFill()
         for spot in spots { NSBezierPath(ovalIn: spot).fill() }
     }
@@ -1603,27 +1667,34 @@ final class RestingLights: NSView {
     /// while it is over the buttons, the gaps between them included, as
     /// macOS lights all three at once.
     static func drawn(spots: [CGRect], pointer: NSPoint?) -> Bool {
-        guard let pointer, let group = group(spots) else { return true }
+        guard let pointer, let group = Lights.hoverRect(spots) else { return true }
         return !group.contains(pointer)
-    }
-
-    private static func group(_ spots: [CGRect]) -> CGRect? {
-        guard let first = spots.first else { return nil }
-        return spots.dropFirst().reduce(first) { $0.union($1) }.insetBy(dx: -2, dy: -2)
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
         tracking = nil
-        guard let group = RestingLights.group(spots) else { return }
+        // A new area hands over its own enter; until then, the screen's reading.
+        over = false
+        guard let group = Lights.hoverRect(spots) else { return }
         let area = NSTrackingArea(rect: group, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
         addTrackingArea(area)
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) { needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { needsDisplay = true }
+    /// The pointer inside the buttons' group, as the tracking area said.
+    private(set) var over = false {
+        didSet { if over != oldValue { needsDisplay = true } }
+    }
+    /// Back with the app behind again: an exit missed while hidden is no
+    /// reason to leave the buttons bare.
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        over = false
+    }
+    override func mouseEntered(with event: NSEvent) { over = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { over = false; needsDisplay = true }
 
     /// Never in the way of a click: the real buttons are underneath, and they
     /// come back the moment the app does.

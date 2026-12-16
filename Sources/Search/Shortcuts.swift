@@ -145,19 +145,22 @@ struct KeyCombo: Codable, Hashable {
     /// What is held with the top row to pick a tab: ⌘, or ⌃ with spaces on ⌘.
     static var tabNumberModifier: NSEvent.ModifierFlags { spacesOnCommand ? .control : .command }
 
-    /// Whether the tabs' numbers should show: their modifier held, alone
-    /// or with others, as ⌘ always was.
+    /// Whether the tabs' numbers should show while their modifier is held.
     static func holdsTabNumbers(_ flags: NSEvent.ModifierFlags) -> Bool {
-        flags.contains(tabNumberModifier)
+        holdsNumbers(tabNumberModifier, in: flags)
     }
 
     /// What is held with the top row to go to a space: ⌃, or ⌘ with spaces on ⌘.
     static var spaceNumberModifier: NSEvent.ModifierFlags { spacesOnCommand ? .command : .control }
 
-    /// Whether the spaces' numbers should show (idea 1451): their modifier
-    /// held, alone or with others, as the tabs' is.
+    /// Whether the spaces' numbers should show while their modifier is held (idea 1451).
     static func holdsSpaceNumbers(_ flags: NSEvent.ModifierFlags) -> Bool {
-        flags.contains(spaceNumberModifier)
+        holdsNumbers(spaceNumberModifier, in: flags)
+    }
+
+    private static func holdsNumbers(_ modifier: NSEvent.ModifierFlags, in flags: NSEvent.ModifierFlags) -> Bool {
+        // Clear the hints before macOS takes the screenshot key, including ⌃ for copying to the clipboard.
+        flags.contains(modifier) && !flags.contains([.command, .shift])
     }
 
     /// The tab numbers as menus write them: "⌘1–⌘9", or "⌃1–⌃9".
@@ -248,6 +251,7 @@ struct Command: Identifiable {
         Command("file.import", "Bring Things Over…", .file, nil) { $0.bringingIn = "" },
         Command("file.exportSpaces", "Export Spaces…", .file, nil) { $0.exportSpaces() },
         Command("file.exportBookmarks", "Export Bookmarks…", .file, nil) { $0.exportBookmarks() },
+        Command("file.exportHistory", "Export History…", .file, nil) { $0.exportHistory() },
         Command("file.share", "Share…", .file, nil) { $0.share() },
         Command("file.savePage", "Save Page As…", .file, nil) { $0.savePage() },
         Command("file.exportPDF", "Export as PDF…", .file, nil) { $0.exportPDF() },
@@ -267,6 +271,8 @@ struct Command: Identifiable {
 
         Command("view.sidebar", "Show Tabs in Sidebar", .view, KeyCombo("s", shift: true)) { $0.toggleSidebar() },
         Command("view.fold", "Hide Sidebar or Tab Bar", .view, KeyCombo("s")) { $0.toggleFold() },
+        // As Arc's View › Show Toolbar: the address row above the page, on or off.
+        Command("view.toolbar", "Show Toolbar", .view, nil) { $0.prefs.toggleToolbar() },
         Command(Command.floatingSidebar, "Toggle Floating Sidebar", .view, nil) { $0.toggleFloatingSidebar() },
         // Every tab group of the space at once, as Arc's folders (⌥⌘[ and ⌥⌘],
         // beside ⌘[ and ⌘], which go back and forward).
@@ -274,6 +280,7 @@ struct Command: Identifiable {
         Command("view.unfoldGroups", "Unfold All Groups", .view, KeyCombo("]", option: true)) { $0.foldAllGroups(false) },
         Command("view.reload", "Reload Page", .view, KeyCombo("r")) { $0.reload() },
         Command("view.reloadOrigin", "Reload Page From Origin", .view, KeyCombo("r", option: true)) { $0.reload(fromOrigin: true) },
+        Command(SiteDataReload.command, SiteDataReload.title, .view, nil) { $0.clearSiteAndReload() },
         Command("view.reader", "Reading Mode", .view, KeyCombo("r", shift: true)) { $0.toggleReader() },
         Command("view.float", "Float Video", .view, KeyCombo("p", shift: true)) { $0.toggleFloat() },
         // Native always-on-top window level (#1974). No default key so nothing
@@ -304,6 +311,10 @@ struct Command: Identifiable {
 
         Command("tabs.back", "Back", .tabs, KeyCombo("[")) { $0.back() },
         Command("tabs.forward", "Forward", .tabs, KeyCombo("]")) { $0.forward() },
+        // No key until you give one (#2369): the list a held Back or Forward
+        // shows, for whoever works from the keyboard or hides those buttons.
+        Command("tabs.backHistory", "Show Back History", .tabs, nil) { Rewind.show($0, back: true) },
+        Command("tabs.forwardHistory", "Show Forward History", .tabs, nil) { Rewind.show($0, back: false) },
         Command("tabs.next", "Next Tab", .tabs, KeyCombo("]", shift: true)) { $0.step(1) },
         // ⌃Tab's switcher, most recently used first, on a key of your own
         // (Arc lets you move it). Held, its ⌃, ⌥ or ⌘ keeps the switcher up;
@@ -686,8 +697,8 @@ extension ShortcutStore {
 
     /// The commands of every extension loaded, with a name to show.
     func extensionCommands() -> [ExtensionCommand] {
-        let names = Dictionary(Extensions.shared.installed.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        return Extensions.shared.contexts.sorted { $0.key < $1.key }.flatMap { ext, context in
+        let names = Dictionary(Extensions.front.installed.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        return Extensions.front.contexts.sorted { $0.key < $1.key }.flatMap { ext, context in
             context.commands.map {
                 ExtensionCommand(id: "ext:\(ext):\($0.id)", extensionName: names[ext] ?? ext, command: $0)
             }

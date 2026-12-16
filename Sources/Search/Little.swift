@@ -69,7 +69,7 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         // Not in the row until kept: extensions are told of it here, as of a
         // peek (see Extensions.openedAside). A tab lifted from the row is
         // told once the row has let it go (Extensions.follow), not twice.
-        if #available(macOS 15.4, *), !lifted { Extensions.shared.openedAside(tab) }
+        if #available(macOS 15.4, *), !lifted { Extensions.of(browser.profileID).openedAside(tab) }
         // A page a small window's page opened has its opener's sign-ins
         // (WebKit hands it the opener's configuration), whatever space the
         // browser's window shows by now; a lifted tab has its row's.
@@ -96,6 +96,7 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         // On the desktop you are on, another app's full screen too (see
         // `behavior`), never a switch to the desktop Search last had.
         OneWindow.onActiveSpace(little.window, after: nil) { little.window.makeKeyAndOrderFront(nil) }
+        little.came(over: StayBehind.takeCameOver())
         // Asked again if the app in front didn't hand the front over: the
         // address field from any app is a panel that never made Search the
         // app in front, so a plain activate() left the window behind (#1494).
@@ -148,9 +149,29 @@ final class LittleWindow: NSObject, NSWindowDelegate {
     static func rehome(from leaving: Browser, to heir: Browser) {
         for little in open where little.browser === leaving {
             little.browser = heir
+            // Its page's delegate too, or a crash there reached the
+            // closed window, or nobody, and the page stayed white.
+            // Only the delegate: prepare would undo the handlers this window
+            // set on the tab after it (leave, onZoom).
+            little.tab.delegate = heir
             if let space = little.liftedSpace, !heir.spaces.contains(where: { $0.id == space }) {
                 little.liftedSpace = heir.spaceID
             }
+        }
+    }
+
+    /// A space's sign-ins changed: a small window whose page loaded in it
+    /// opens again with the space's other store, as its tabs in the windows
+    /// do (see Browser.setSpaceSignIns).
+    static func rehome(in space: UUID) {
+        for little in open where little.loadedSpace == space {
+            // An extension's page has its own configuration, as Move to
+            // Space leaves it: not a site whose sign-ins the space holds.
+            guard little.tab.address.flatMap({ Browser.extensionHost(of: $0) }) == nil else { continue }
+            little.tab.rehome(in: space, includingBench: true)
+            // Its page is drawn here, not by the row: build the new view
+            // now, rather than leave the window blank until something asks.
+            _ = little.tab.wake()
         }
     }
 
@@ -187,7 +208,67 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         guard !Store.testing else { return LittleWindow.fronted = tab.id }
         if window.isMiniaturized { window.deminiaturize(nil) }
         OneWindow.onActiveSpace(window, after: nil) { window.makeKeyAndOrderFront(nil) }
+        if let app = StayBehind.takeCameOver() { came(over: app) }
         Links.comeForward(alone: true)
+    }
+
+    /// The app it was opened over for a link, to hand the front back to
+    /// when it closes (reported by email): closed, the Mac made the
+    /// browser's window key and brought it over the app you were in. Nil
+    /// once a browser window has been used meanwhile, and for one opened
+    /// from inside Search: closing it then leaves Search as it is.
+    private(set) var cameOver: pid_t?
+    private var cameOverAt: TimeInterval = 0
+
+    /// Opened over `app`, now or at `at` (the bench's clock).
+    func came(over app: pid_t?, at: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        cameOver = app
+        cameOverAt = at
+    }
+
+    /// A browser window made key: the person went to the browser, so a
+    /// small window closed after that leaves Search in front. Not in the
+    /// moment the small window comes in, when macOS may make the browser's
+    /// window key on its way (see StayBehind).
+    static func browserWindowBecameKey(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        for little in open where little.cameOver != nil && now - little.cameOverAt >= StayBehind.window {
+            little.cameOver = nil
+        }
+    }
+
+    /// Whom closing a small window hands the front back to: the app it came
+    /// over, when it is the window in use (in front, with the keys), no
+    /// other small window is on screen to take the keys, and the browser
+    /// wasn't used meanwhile (`cameOver` is nil then). Nil leaves the
+    /// front to the Mac, which gives it to Search's next window.
+    nonisolated static func handBack(cameOver: pid_t?, own: pid_t, inUse: Bool, othersShown: Bool) -> pid_t? {
+        guard let cameOver, cameOver != own, inUse, !othersShown else { return nil }
+        return cameOver
+    }
+
+    /// The app handed the front on a test run, which activates nothing —
+    /// for the bench.
+    private(set) static var handedBack: pid_t?
+
+    /// Closed by its button, ⌘W, Escape or a swipe back (not Open in
+    /// Search): the app it came over goes back in front, before the Mac
+    /// can bring the browser's window over it.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        let others = LittleWindow.open.contains { $0 !== self && $0.window.isVisible && !$0.window.isMiniaturized }
+        let inUse = Store.testing || (NSApp.isActive && window.isKeyWindow)
+        guard let pid = LittleWindow.handBack(cameOver: cameOver, own: ProcessInfo.processInfo.processIdentifier,
+                                              inUse: inUse, othersShown: others)
+        else { return true }
+        cameOver = nil
+        guard !Store.testing else {
+            LittleWindow.handedBack = pid
+            return true
+        }
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return true }
+        // Its own front window only, as it was: never all of its windows.
+        if #available(macOS 14, *) { NSApp.yieldActivation(to: app) }
+        app.activate(options: [])
+        return true
     }
 
     /// How it sits among the Mac's desktops (idea 1557): over whatever is
@@ -199,7 +280,15 @@ final class LittleWindow: NSObject, NSWindowDelegate {
     /// full screen or into Split View itself, where it stopped answering;
     /// the green button zooms it, and Open in Search (⌘O) is the way to a
     /// whole window.
-    nonisolated static let behavior: NSWindow.CollectionBehavior = [.fullScreenAuxiliary, .fullScreenDisallowsTiling]
+    ///
+    /// It moves to the desktop you are on whenever it is made active, not
+    /// only for the moment it is ordered in (reported by email): Search is
+    /// made the app in front a moment after the window is ordered in, and
+    /// by then OneWindow.onActiveSpace had already taken the move back, so
+    /// over an app in full screen that activation slid you to another
+    /// desktop to show it. With the move kept, being made active never
+    /// switches desktops: the window comes to the one on screen.
+    nonisolated static let behavior: NSWindow.CollectionBehavior = [.fullScreenAuxiliary, .fullScreenDisallowsTiling, .moveToActiveSpace]
 
     /// The card the switcher is on, or the one clicked: a small window
     /// forward, or a tab in its browser window.
@@ -236,6 +325,14 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         watching.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
         ) { _ in MainActor.assumeIsolated { switcher.cancel() } })
+        watching.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { note in
+            guard let window = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                if Browsers.isBrowserWindow(window) { browserWindowBecameKey() }
+            }
+        })
     }
 
     private init(tab: Tab, browser: Browser, space: UUID?, loaded: UUID) {
@@ -364,8 +461,20 @@ final class LittleWindow: NSObject, NSWindowDelegate {
             if combo == keys.key(for: "view.actualSize") { tab.resetZoom(); return true }
             // An arrow the text system uses moves the caret in this page.
             if combo.movesCaret, tab.typing || tab.built?.inputContext != nil { return false }
+            if combo == keys.key(for: SiteDataReload.command) {
+                if !event.isARepeat { tab.clearSiteAndReload() }
+                return true
+            }
             if combo == keys.key(for: "tabs.back") { tab.back(); return true }
             if combo == keys.key(for: "tabs.forward") { tab.forward(); return true }
+            if combo == keys.key(for: "tabs.backHistory") {
+                if !event.isARepeat { Rewind.show(tab, back: true, in: window) }
+                return true
+            }
+            if combo == keys.key(for: "tabs.forwardHistory") {
+                if !event.isARepeat { Rewind.show(tab, back: false, in: window) }
+                return true
+            }
             // Previous and next tab walk the small windows, not the row
             // in the window behind this one.
             if combo == keys.key(for: "tabs.next") { step(1); return true }
@@ -532,10 +641,15 @@ final class LittleWindow: NSObject, NSWindowDelegate {
         }
     }
 
-    private func keep(into browser: Browser) {
+    func keep(into browser: Browser) {
         kept = true
         // In the row, back from the first page goes nowhere, as any tab's.
         tab.leave = nil
+        // Its page out of this window first: closed, the window isn't let
+        // go of, and its page stage, still watching the tab, took the page
+        // back from the browser's window, which stayed black until another
+        // tab was picked (#2477, Open in another space with its own sign-ins).
+        window.contentView = nil
         // As a tab moved from another window is: this window's delegate,
         // and this window's space, with its sign-ins.
         browser.receive(tab)
@@ -666,8 +780,32 @@ struct LittleView: View {
     /// a window that has no such list.
     var cards: Browser? = nil
 
+    /// The line lies over the page, which runs up under it (LittleGlass),
+    /// rather than above it; an extension's popup window (no `keep`) is
+    /// the browser's and keeps the line on its ground, above the page.
+    private var underLine: Bool { keep != nil && LittleGlass.on }
+
     var body: some View {
-        VStack(spacing: 0) {
+        ZStack(alignment: .top) {
+            ZStack {
+                // Out from under the line until the page is scrolled.
+                WebStage(page: tab.built ?? tab.web, top: underLine ? 34 : 0)
+                if let cards { CardsOverPage(browser: cards, tab: tab.id) }
+                // A page that never came says so, with Try again, as in a tab.
+                if let failure = tab.failure {
+                    Trouble(message: failure) { tab.reload() }
+                        .transition(.opacity)
+                }
+                Swiping(pulling: tab.pulling)
+            }
+            .animation(Motion.quick, value: tab.failure)
+            // WebKit leaves the strip it holds the page out of clear, so the
+            // band would blur the window's ground there until the page is
+            // scrolled: the page's own colour instead, as Safari stretches
+            // a page's top up under its toolbar (underPageBackgroundColor
+            // paints only an overscroll, tried 11 Dec 2026).
+            .background(underLine ? tab.pageColor.map(Color.init(nsColor:)) ?? Palette.ground : Palette.ground)
+            .padding(.top, underLine ? 0 : 34)
             HStack(spacing: 0) {
                 HStack(spacing: 10) {
                     // Room for the window's own buttons, which sit on this line.
@@ -695,7 +833,7 @@ struct LittleView: View {
                     if let keep, let spaces, keepIn != nil {
                         OpenInPill(keep: keep, home: home(), spaces: spaces)
                     } else if let keep {
-                        Pill("Open in Search", action: keep)
+                        Pill("Open in Search", glass: LittleGlass.on, action: keep)
                             .help("Open in Search   ⌘O")
                     } else {
                         Spacer().frame(width: 64)
@@ -704,19 +842,8 @@ struct LittleView: View {
                 .padding(.trailing, 10)
             }
             .frame(height: 34)
-            ZStack {
-                WebStage(page: tab.built ?? tab.web)
-                if let cards { CardsOverPage(browser: cards, tab: tab.id) }
-                // A page that never came says so, with Try again, as in a tab.
-                if let failure = tab.failure {
-                    Trouble(message: failure) { tab.reload() }
-                        .transition(.opacity)
-                }
-                Swiping(pulling: tab.pulling)
-            }
-            .animation(Motion.quick, value: tab.failure)
+            .modifier(LittleGlass.Band(on: underLine))
         }
-        .background(Palette.ground)
         .overlay(alignment: .bottom) { if let note { LittleToast(note: note) } }
         .overlay { if let spaces, let keepIn { LittleSpacesMenu(spaces: spaces, home: home(), pick: keepIn) } }
         .ignoresSafeArea()
@@ -763,6 +890,83 @@ private struct LittleTitleStrip: View {
 
         var body: some View {
             if !spaces.open { DragStrip() }
+        }
+    }
+}
+
+/// The small window's line as Maps has its toolbar on macOS 26 and later:
+/// a blurred band across the top, the page running up under it, and
+/// the one control on it in a capsule of Liquid Glass. Before 26, the line and
+/// Open in keep the window's ground, as they were. Only with Settings ›
+/// Appearance › Window › Glass on: a see-through window's link windows see
+/// through too; off, they look as they always did.
+@MainActor
+enum LittleGlass {
+    static var on: Bool {
+        if #available(macOS 26, *) { return Shared.prefs.glass }
+        return false
+    }
+
+    /// The line's band, copied from Maps' toolbar on macOS 27: the page
+    /// under the line blurred and its colors lifted, cut off on a hard
+    /// edge with a light hairline. AppKit draws that edge only over an
+    /// NSScrollView, never a WKWebView (tried 11 Dec 2026), so the band is
+    /// Core Image filters on what lies behind it. Tuned against Maps on a
+    /// dark map: Maps' band 58.4 luminance, sd 6.5; this one 55.8, sd 9.
+    /// The ground itself when off.
+    struct Band: ViewModifier {
+        let on: Bool
+        func body(content: Content) -> some View {
+            if on {
+                content
+                    .background(Blur())
+                    .overlay(alignment: .bottom) {
+                        Color.white.opacity(0.12).frame(height: 0.5).allowsHitTesting(false)
+                    }
+            } else {
+                content.background(Palette.ground)
+            }
+        }
+
+        private struct Blur: NSViewRepresentable {
+            func makeNSView(context: Context) -> Backdrop { Backdrop() }
+            func updateNSView(_ view: Backdrop, context: Context) {}
+        }
+
+        final class Backdrop: NSView {
+            init() {
+                super.init(frame: .zero)
+                wantsLayer = true
+                layerUsesCoreImageFilters = true
+                layer?.masksToBounds = true
+                // A layer with nothing in it gets no backdrop to filter.
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(0.001).cgColor
+                let blur = CIFilter(name: "CIGaussianBlur")
+                blur?.setValue(28, forKey: kCIInputRadiusKey)
+                let color = CIFilter(name: "CIColorControls")
+                color?.setValue(2.0, forKey: kCIInputSaturationKey)
+                color?.setValue(0.002, forKey: kCIInputBrightnessKey)
+                backgroundFilters = [blur, color].compactMap { $0 }
+            }
+
+            required init?(coder: NSCoder) { nil }
+
+            // The line's strip under it takes the presses.
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
+    }
+
+    /// The pill's capsule: Liquid Glass from 26, the ground and its hairline before.
+    struct Capsuled: ViewModifier {
+        func body(content: Content) -> some View {
+            if #available(macOS 26, *) {
+                content.clipShape(Capsule()).glassEffect(.regular, in: Capsule())
+            } else {
+                content
+                    .background(Palette.ground)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 1))
+            }
         }
     }
 }
@@ -835,13 +1039,11 @@ struct OpenInPill: View {
                 .help("Open in Another Space")
             }
             .fixedSize()
-            .background(Palette.ground)
-            .clipShape(Capsule())
-            .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 1))
+            .modifier(LittleGlass.Capsuled())
             .animation(Motion.quick, value: hovering)
             .animation(Motion.quick, value: spaces.open)
         } else {
-            Pill("Open in Search", action: keep)
+            Pill("Open in Search", glass: LittleGlass.on, action: keep)
                 .help("Open in Search   ⌘O")
         }
     }

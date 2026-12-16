@@ -21,6 +21,7 @@ struct PinFolderHeading: View {
 
     @State private var draft = ""
     @State private var hovering = false
+    @State private var choosingColor = false
     @State private var spot = FolderPeek.Spot()
     @FocusState private var focused: Bool
 
@@ -55,7 +56,15 @@ struct PinFolderHeading: View {
         .background { if measured { FolderPeek.Holder(spot: spot) } }
         .onDisappear { if measured { FolderPeek.gone(folder.id, from: browser) } }
         .contextMenu { if interactive { menu } }
+        .popover(isPresented: $choosingColor,
+                 hangingFrom: prefs.sidePosition == .right ? .leading : .trailing) {
+            ColourSwatches(selected: folder.paletteIndex ?? 0) {
+                browser.setPinFolderColor(folder.id, to: $0)
+            }
+            .padding(16)
+        }
         .accessibilityLabel(folder.name)
+        .accessibilityValue(folder.paletteIndex.map { Spaces.colourNames[$0] } ?? "")
         .accessibilityHint(folder.collapsed ? "Folded folder" : "Folder")
     }
 
@@ -94,6 +103,7 @@ struct PinFolderHeading: View {
                 // The folder where a tab's icon is, as large; its name as a tab's title.
                 Image(systemName: glyph)
                     .font(.system(size: mark * 0.8))
+                    .foregroundStyle(folder.paletteIndex.map { Spaces.colours[$0] } ?? titleColour(hovering: false))
                     .frame(width: mark, height: mark)
                 if editing {
                     field
@@ -172,6 +182,7 @@ struct PinFolderHeading: View {
         let folders = browser.pinFolders
         Button("Rename Folder") { browser.editingPinFolder = folder.id }
         Button(folder.collapsed ? "Expand Folder" : "Collapse Folder") { browser.togglePinFolder(folder.id) }
+        Button("Colour…") { choosingColor = true }
         if folder.isLive {
             Button("Refresh") { LiveFolders.refresh(folder.id, in: browser.spaceID) }
         } else {
@@ -190,10 +201,82 @@ struct PinFolderHeading: View {
                     .disabled(folder.parent == entry.folder.id || !PinTree.canMove(folder.id, into: entry.folder.id, in: folders))
             }
         }
+        if browser.showsSpaces && browser.prefs.showsPinFolders {
+            Menu("Move Folder to Space") {
+                ForEach(browser.spaces.filter { $0.id != browser.spaceID }) { space in
+                    Button {
+                        browser.move(pinFolder: folder.id, toSpace: space.id)
+                    } label: {
+                        Label(space.name, systemImage: space.symbol)
+                    }
+                }
+                if browser.spaces.count > 1 { Divider() }
+                Button("New Space…") {
+                    browser.askForSpace { space in
+                        browser.move(pinFolder: folder.id, toSpace: space.id) {
+                            browser.switchSpace(to: space.id)
+                        }
+                    }
+                }
+            }
+            .help("Pages moved to a Space with different sign-ins reopen there.")
+        }
         Divider()
         Button("Delete Folder") { browser.deletePinFolder(folder.id) }
         if !folder.isLive && browser.hasPins(inFolder: folder.id) {
             Button("Delete Folder and Pins") { browser.deletePinFolder(folder.id, deletingPins: true) }
+        }
+    }
+}
+
+extension PinFolder {
+    /// An index from a newer palette stays in the file but draws as None.
+    var paletteIndex: Int? {
+        guard let color, color > 0, Spaces.colours.indices.contains(color) else { return nil }
+        return color
+    }
+}
+
+/// One piece of a folder's background. As in GroupBand, bridge the gap
+/// between rows without changing the size or hit area of any of them.
+struct PinFolderBand: Equatable {
+    let folder: UUID
+    let color: Int
+    let first: Bool
+    var last = true
+
+    /// Walk the visible rows once. A nested folder with a color of its
+    /// own replaces its parent's tint until the next sibling. Use depth
+    /// rather than parent IDs: a folded branch can still show its active pin.
+    static func pieces(_ lines: [PinRowLine]) -> [UUID: Self] {
+        var stack: [(depth: Int, folder: UUID, color: Int)] = []
+        var pieces: [UUID: Self] = [:]
+        var previous: UUID?
+        for line in lines {
+            while let top = stack.last, top.depth >= line.depth { stack.removeLast() }
+            if case .folder(let folder, let depth) = line, let color = folder.paletteIndex {
+                stack.append((depth, folder.id, color))
+            }
+            guard let top = stack.last else { previous = nil; continue }
+            let joins = previous.flatMap { pieces[$0]?.folder } == top.folder
+            if joins, let previous { pieces[previous]?.last = false }
+            pieces[line.id] = Self(folder: top.folder, color: top.color, first: !joins)
+            previous = line.id
+        }
+        return pieces
+    }
+
+    @ViewBuilder
+    func background(compact: Bool, dark: Bool, gap: CGFloat) -> some View {
+        if let opacity = Spaces.wash(color, dark: dark) {
+            let radius: CGFloat = compact ? 6 : 9
+            UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0,
+                                   bottomLeadingRadius: last ? radius : 0,
+                                   bottomTrailingRadius: last ? radius : 0,
+                                   topTrailingRadius: first ? radius : 0, style: .continuous)
+                .fill(Spaces.colours[color].opacity(opacity))
+                .padding(.bottom, last ? 0 : -gap)
+                .allowsHitTesting(false)
         }
     }
 }
@@ -264,18 +347,6 @@ enum PinFolderMenu {
             guard case .folder(let folder, let depth) = line else { return nil }
             return Entry(folder: folder, title: String(repeating: "    ", count: depth) + folder.name)
         }
-    }
-}
-
-/// Where a carried pin would go beside another: a thin line over or under
-/// that row.
-struct PinFolderMark: View {
-    var body: some View {
-        Capsule()
-            .fill(Color.accentColor)
-            .frame(height: 2)
-            .padding(.horizontal, 6)
-            .allowsHitTesting(false)
     }
 }
 

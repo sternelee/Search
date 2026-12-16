@@ -445,8 +445,8 @@ final class SyncTests: XCTestCase {
         let s = UUID()
         let feed = URL(string: "https://blog.example/feed")!
         let work = PinFolder(id: UUID(), name: "Work")
-        let inner = PinFolder(id: UUID(), name: "Inner", parent: work.id)
-        let live = PinFolder(id: UUID(), name: "Blog", feed: feed)
+        let inner = PinFolder(id: UUID(), name: "Inner", parent: work.id, color: 2)
+        let live = PinFolder(id: UUID(), name: "Blog", feed: feed, color: 5)
         var mail = pin("M", "https://mail.example/", listed: true)
         mail.folder = inner.id
         var items = SyncItems.pins(bySpace: [s: [mail]], shared: [], base: [:])
@@ -462,6 +462,15 @@ final class SyncTests: XCTestCase {
         // Neither is in what goes.
         XCTAssertEqual(SyncItems.pinFolders([s: [folded, inner, fetched]]), SyncItems.pinFolders([s: [work, inner, live]]))
         // Every item is one this build reads, so can be deleted.
+        for (key, text) in items { XCTAssertTrue(SyncItems.understood(key, text), key) }
+    }
+
+    func testAFolderWhoseColorDoesntReadIsKeptAsNone() {
+        let s = UUID(), work = PinFolder(id: UUID(), name: "Work"), odd = PinFolder(id: UUID(), name: "Odd")
+        var items = SyncItems.pinFolders([s: [work, odd]])
+        items[SyncItems.pinFolderKey(s, work.id)] = #"{"name":"Work","color":"blue"}"#
+        items[SyncItems.pinFolderKey(s, odd.id)] = #"{"name":"Odd","color":1e40}"#
+        XCTAssertEqual(SyncItems.applyPinFolders(items, space: s, local: []), [work, odd])
         for (key, text) in items { XCTAssertTrue(SyncItems.understood(key, text), key) }
     }
 

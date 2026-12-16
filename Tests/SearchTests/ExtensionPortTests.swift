@@ -15,6 +15,8 @@ final class ExtensionPortTests: XCTestCase {
             const inContent = \#(content), own = "webkit-extension://test/", background = false;
             const put = (target, key, value) => { target[key] = value; };
             const untabbed = (sender) => sender;
+            // Defined before the content-script return; ExtensionWorkerPortTests covers them.
+            const keyMark = "\u{2060}search-port:", keyed = (port) => port;
             const makeEvent = () => {
               const listeners = new Set();
               return { addListener: f => listeners.add(f), removeListener: f => listeners.delete(f),
@@ -44,6 +46,11 @@ final class ExtensionPortTests: XCTestCase {
             XCTAssertEqual(js.evaluateScript("received.length")?.toInt32(), content ? 2 : 1)
             js.evaluateScript("runtime.connect('another-extension').postMessage({ external: true });")
             XCTAssertEqual(js.evaluateScript("sent.external")?.toBool(), true)
+            // An empty id is the extension's own, as Chrome takes it
+            // (LastPass's popup): numbered like a port with no id.
+            js.evaluateScript("runtime.connect('', { name: 'state' }).postMessage({ empty: true });")
+            XCTAssertEqual(js.evaluateScript("sent.empty === true")?.toBool(), content)
+            XCTAssertEqual(js.evaluateScript("Array.isArray(sent.__searchPort)")?.toBool(), !content)
         }
     }
 }

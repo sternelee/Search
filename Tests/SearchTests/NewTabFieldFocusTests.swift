@@ -158,6 +158,39 @@ final class NewTabFieldFocusTests: XCTestCase {
         XCTAssertEqual(NSCursor.current, NSCursor.arrow, "leaving the address field onto CursorGround must restore the arrow cursor")
     }
 
+    func testNewTabAddressFieldRestoresArrowOnExit() async throws {
+        let browser = makePlainNewTabBrowser()
+        let (window, field, _) = try await hostField(for: browser)
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        let host = try XCTUnwrap(content.subviews.first)
+        window.setContentSize(NSSize(width: 640, height: 360))
+        host.setFrameOrigin(NSPoint(x: 150, y: 110))
+        host.layoutSubtreeIfNeeded()
+        window.makeFirstResponder(field)
+        XCTAssertNotNil(field.currentEditor())
+        field.updateTrackingAreas()
+        XCTAssertTrue(field.trackingAreas.contains { $0.owner === field && $0.options.contains(.mouseEnteredAndExited) },
+                      "AppKit must notify the field when the pointer leaves its bounds")
+
+        let rect = field.convert(field.bounds, to: nil)
+        let outside = [
+            NSPoint(x: rect.minX - 1, y: rect.midY),
+            NSPoint(x: rect.maxX + 1, y: rect.midY),
+            NSPoint(x: rect.midX, y: rect.minY - 1),
+            NSPoint(x: rect.midX, y: rect.maxY + 1),
+        ]
+        for point in outside {
+            XCTAssertTrue(content.bounds.contains(content.convert(point, from: nil)))
+            let exited = try XCTUnwrap(NSEvent.enterExitEvent(with: .mouseExited, location: point,
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, trackingNumber: 0, userData: nil))
+            NSCursor.iBeam.set()
+            field.mouseExited(with: exited)
+            XCTAssertEqual(NSCursor.current, .arrow, "leaving the field at \(point) should restore the arrow")
+        }
+    }
+
     /// ⌘T from a page with The field in the middle of the window on: the
     /// window's field is made, then the field of the pane just left, which
     /// never reaches a window. The window's field stays the one on show and
@@ -185,6 +218,132 @@ final class NewTabFieldFocusTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertNotNil(field.currentEditor(), "the new tab's field takes the keys")
         withExtendedLifetime(pane) {}
+    }
+
+    func testBlankTabFocusAcrossNewTabAndTabSwitches() async throws {
+        _ = NSApplication.shared
+        activationPolicy = NSApp.activationPolicy()
+        NSApp.setActivationPolicy(.prohibited)
+
+        let browser = Browser(record: WindowRecord())
+        browser.welcoming = false
+        browser.newsShowing = false
+        Browsers.register(browser)
+        browsers.append(browser)
+
+        let prefs = browser.prefs
+        let saved = (prefs.floatingNewTab, prefs.splitView, prefs.fieldOnWindow, prefs.newTabEveryTime, prefs.addressLine)
+        restorePrefs = {
+            (prefs.floatingNewTab, prefs.splitView, prefs.fieldOnWindow, prefs.newTabEveryTime, prefs.addressLine) = saved
+        }
+
+        prefs.splitView = true
+        prefs.fieldOnWindow = false
+        prefs.newTabEveryTime = true
+        prefs.addressLine = false
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -20_000, y: -20_000, width: 900, height: 600),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let content = NSHostingView(rootView: ContentView(browser: browser))
+        content.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        content.autoresizingMask = [.width, .height]
+        let otherControl = FocusableView(frame: NSRect(x: 0, y: 0, width: 40, height: 20))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        container.addSubview(otherControl)
+        container.addSubview(content)
+        window.contentView = container
+        window.orderFrontRegardless()
+        defer {
+            ContentView.forget(browser)
+            window.contentView = nil
+            window.close()
+        }
+
+        func assertFieldFocused(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            let fields = findFields(in: content)
+            XCTAssertFalse(fields.isEmpty, "\(label): expected AddressField in contentView", file: file, line: line)
+            let focused = fields.first { field in
+                guard let editor = field.currentEditor() as? NSTextView else { return false }
+                return window.firstResponder === editor
+            }
+            XCTAssertNotNil(
+                focused,
+                "\(label): expected an AddressField editor to be firstResponder, got \(String(describing: window.firstResponder)) across \(fields.count) field(s)",
+                file: file,
+                line: line
+            )
+        }
+
+        // Start with a web tab loaded.
+        let webTab = try XCTUnwrap(browser.active)
+        webTab.go(to: URL(string: "about:blank")!)
+        webTab.web.showFirstFrame()
+        try await Task.sleep(for: .milliseconds(250))
+
+        for splitView in [true, false] {
+            for fieldOnWindow in [false, true] {
+                prefs.splitView = splitView
+                prefs.fieldOnWindow = fieldOnWindow
+                prefs.addressLine = false
+                let tag = "split=\(splitView) window=\(fieldOnWindow)"
+
+                // 1. Floating New Tab OFF: newTab() from web tab must focus address field.
+                browser.select(webTab)
+                try await Task.sleep(for: .milliseconds(200))
+                prefs.floatingNewTab = false
+                let blank1 = browser.newTab()
+                try await Task.sleep(for: .milliseconds(300))
+                assertFieldFocused("[\(tag)] newTab (floatingNewTab=false)")
+
+                // 2. Switch from web tab while floating field (⌘T) is open directly to existing blank tab.
+                prefs.floatingNewTab = true
+                browser.select(webTab)
+                try await Task.sleep(for: .milliseconds(200))
+                browser.launch()
+                try await Task.sleep(for: .milliseconds(250))
+                XCTAssertTrue(browser.launching && browser.fieldShowing)
+                // Hand focus off to another control before selecting the blank tab,
+                // as clicking a tab row or invoking a menu/shortcut can leave the
+                // previous field unfocused while fieldShowing remains true -> true.
+                for current in findFields(in: content) { current.handedOff = true }
+                window.makeFirstResponder(otherControl)
+                browser.select(blank1)
+                try await Task.sleep(for: .milliseconds(300))
+                assertFieldFocused("[\(tag)] select existing blank while fieldShowing stayed true")
+
+                // 3. Switch from unfocused blank tab (focus handed off to another view) to another blank tab.
+                prefs.floatingNewTab = false
+                let blank2 = browser.newTab()
+                try await Task.sleep(for: .milliseconds(300))
+                for current in findFields(in: content) { current.handedOff = true }
+                window.makeFirstResponder(otherControl)
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertTrue(window.firstResponder === otherControl)
+                browser.select(blank1)
+                try await Task.sleep(for: .milliseconds(300))
+                assertFieldFocused("[\(tag)] select blank1 from unfocused blank2")
+
+                // 4. Dismiss inline address-bar editing back to a blank tab's own field.
+                prefs.addressLine = true
+                browser.edit(inAddressLine: true)
+                try await Task.sleep(for: .milliseconds(250))
+                for current in findFields(in: content) { current.handedOff = true }
+                window.makeFirstResponder(otherControl)
+                browser.dismiss()
+                try await Task.sleep(for: .milliseconds(300))
+                assertFieldFocused("[\(tag)] dismiss inline address edit back to blank tab")
+                prefs.addressLine = false
+
+                // Clean up created blank tabs before next combo.
+                browser.close(blank2)
+                browser.close(blank1)
+            }
+        }
     }
 
     // MARK: - Helpers
@@ -232,11 +391,16 @@ final class NewTabFieldFocusTests: XCTestCase {
     }
 
     private func findField(in view: NSView) -> AddressField.Field? {
-        if let f = view as? AddressField.Field { return f }
+        findFields(in: view).first
+    }
+
+    private func findFields(in view: NSView) -> [AddressField.Field] {
+        var found: [AddressField.Field] = []
+        if let f = view as? AddressField.Field { found.append(f) }
         for sub in view.subviews {
-            if let f = findField(in: sub) { return f }
+            found.append(contentsOf: findFields(in: sub))
         }
-        return nil
+        return found
     }
 }
 

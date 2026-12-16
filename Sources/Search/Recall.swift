@@ -134,6 +134,7 @@ struct HistoryPanel: View {
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.muted)
                     Spacer()
+                    Pill("Export…") { browser.exportHistory() }
                     Pill("Clear…") { withAnimation(Motion.settle) { browser.recallMode = .clearing } }
                 }
             }
@@ -573,12 +574,20 @@ struct DownloadsPanel: View {
                                 }
                                 .frame(width: 68, height: 3)
                         }
-                        // A row with three buttons has little room left: say
-                        // less rather than cut the amount out of the middle.
-                        ViewThatFits(in: .horizontal) {
-                            status("\(stateLabel) · \(bytes)")
-                            status("\(stateLabel) · \(received)")
-                            status(stateLabel)
+                        // Keep the rate visible even in the narrow side panel.
+                        if prefs.showsDownloadSpeed, let speed = entry.speedLabel {
+                            ViewThatFits(in: .horizontal) {
+                                status("\(stateLabel) · \(bytes) · \(speed)")
+                                status("\(bytes) · \(speed)")
+                                status("\(received) · \(speed)")
+                                status(speed)
+                            }
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                status("\(stateLabel) · \(bytes)")
+                                status("\(stateLabel) · \(received)")
+                                status(stateLabel)
+                            }
                         }
                     }
                     if case .failed = entry.state {
@@ -609,6 +618,9 @@ struct DownloadsPanel: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            // Its link clicked again while it comes in: this one (idea 512).
+            .background(Palette.ink.opacity(entry.spotlit ? 0.07 : 0))
+            .animation(.easeOut(duration: 0.3), value: entry.spotlit)
             .contentShape(Rectangle())
             .contextMenu { if let address = entry.address { CopyAddress(address: address) } }
         }

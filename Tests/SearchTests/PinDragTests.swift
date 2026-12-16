@@ -71,6 +71,26 @@ final class PinDragTests: XCTestCase {
         XCTAssertEqual(PinDrop.rowSlot(y: 80, heights: rows, gap: 2, ghost: (1, 28)), 2)
     }
 
+    func testLooseInsertionAndSlotAreInverses() {
+        // Of five loose rows, the second carried: a slot above it stands
+        // as it is, a slot past a row down stands past that row — the
+        // end slot (among the other four) stands after the last row.
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 0, carrying: 1), 0)
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 2, carrying: 1), 3, "past one row down: after it, not before it")
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 4, carrying: 1), 5, "the end: after the last row, where it lands")
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 0, carrying: 1), 0)
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 3, carrying: 1), 2)
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 5, carrying: 1), 4)
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 1, carrying: 1), 1, "its own place: the ghost stands there")
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 1, carrying: 1), 1)
+        for carrying in 0..<5 {
+            for slot in 0..<5 where slot != carrying {
+                XCTAssertEqual(PinDrop.looseSlot(insertion: PinDrop.looseInsertion(slot: slot, carrying: carrying),
+                                                  carrying: carrying), slot)
+            }
+        }
+    }
+
     func testGridSlots() {
         let cells = (0..<3).map { CGRect(x: CGFloat($0) * 70, y: 0, width: 66, height: 34) }
         XCTAssertEqual(PinDrop.gridSlot(CGPoint(x: 10, y: 17), cells: cells), 0)
@@ -253,12 +273,19 @@ final class PinDragTests: XCTestCase {
             // The folder, its pin, then the two rows at the top: the second
             // carried onto the last, `over` from its middle.
             let from = try XCTUnwrap(SideBar.drawnPinFrames[t[1].id])
+            let start = point(x: 70, y: Metrics.strip + from.midY, in: window)
+            _ = try await carry(from: start, through: [NSPoint(x: start.x, y: start.y - 8)], in: window)
+            try await settle()
+            // Aim at the row as drawn after lift, once the gaps have opened.
             let onto = try XCTUnwrap(SideBar.drawnPinFrames[t[2].id])
             let end = onto.midY + over
-            var through: [NSPoint] = []
-            var y = from.midY
-            while y < end { y = min(end, y + 6); through.append(point(x: 70, y: Metrics.strip + y, in: window)) }
-            try await drag(from: point(x: 70, y: Metrics.strip + from.midY, in: window), through: through, in: window)
+            var y = from.midY + 8
+            while y < end {
+                y = min(end, y + 6)
+                try await send(.leftMouseDragged, at: point(x: 70, y: Metrics.strip + y, in: window), in: window)
+            }
+            try await send(.leftMouseUp, at: point(x: 70, y: Metrics.strip + end, in: window), in: window)
+            try await settle()
             let order = browser.listedPins.map { pin in t.firstIndex { $0 === pin } ?? -1 }
             XCTAssertEqual(order, expected, "let go \(over) from the last row's middle")
             for tab in browser.tabs where tab.pin != nil { browser.unpin(tab) }
@@ -380,6 +407,9 @@ final class PinDragTests: XCTestCase {
                  prefs.usesSpaces, prefs.sharesPins) = previous
             }
         }
+        // These coordinates describe exactly the rows made below, not a
+        // session that an earlier hosted window left in the test world.
+        Session.write(now: true, space: Space.firstID, Session.Shape(tabs: [], active: 0))
         let browser = Browser(record: WindowRecord())
         browsers.append(browser)
         browser.prefs.sidebar = true

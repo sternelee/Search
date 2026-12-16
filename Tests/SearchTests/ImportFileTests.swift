@@ -10,6 +10,44 @@ final class ImportFileTests: XCTestCase {
         TestWorld.enter()
     }
 
+    func testEncryptedChromiumBookmarksTakePrecedenceOverPlainFile() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = try makeProfile("Default", under: root)
+        let source = Chromium.Source(name: "Fixture", folder: "", service: UUID().uuidString,
+                                     account: "Fixture", app: "", rootOverride: root)
+        try "bookmark-fixture".write(to: root.appendingPathComponent("Safe Storage"), atomically: true, encoding: .utf8)
+        let plainFile = profile.appendingPathComponent("Bookmarks")
+        let stale = [chromiumURL("Stale", "https://stale.example/")]
+        try writeChromiumBookmarks(stale, to: profile)
+        let asks = Chromium.keyAsks
+        let plain = Chromium.bookmarkRead(in: source)
+        XCTAssertEqual(plain.nodes.map(\.title), ["Stale"])
+        XCTAssertTrue(plain.complete)
+        XCTAssertEqual(Chromium.keyAsks, asks)
+        try FileManager.default.removeItem(at: plainFile)
+
+        // v10 AES-CBC over the SHA-256 of the fixture JSON followed by the JSON.
+        let encrypted = try XCTUnwrap(Data(base64Encoded:
+            "djEwnOZ3UnqWivY+njOc8qFM72Y5avu9jtnXUUIkrxIpxyTH8uJDEsF9GX18zBp8kEBWI9OX6rL86o7LPlP6rU0A/SvjTkdZ7h/mmNGNyaxvQrXg0HKbtNsrpWBB6V5QBgho9Fv/0U8Zde1ATxOqRiVSJDC0OjVLllasy/4QUoQOvVoCmedmlOfOTbastefDw0ie"))
+        let encryptedFile = profile.appendingPathComponent("EncryptedBookmarks2")
+        try encrypted.write(to: encryptedFile)
+        XCTAssertEqual(source.profiles.map(\.lastPathComponent), ["Default"])
+        XCTAssertTrue(Chromium.preview(of: source, profile: "Default").hasBookmarks)
+        XCTAssertEqual(Chromium.keyAsks, asks)
+
+        try writeChromiumBookmarks(stale, to: profile)
+        let found = Chromium.bookmarkRead(in: source)
+        XCTAssertEqual(found.nodes.map(\.url), ["https://current.example/"])
+        XCTAssertTrue(found.complete)
+        XCTAssertEqual(Chromium.keyAsks, asks + 1)
+
+        try Data("broken".utf8).write(to: encryptedFile)
+        let fallback = Chromium.bookmarkRead(in: source)
+        XCTAssertEqual(fallback.nodes.map(\.title), ["Stale"])
+        XCTAssertFalse(fallback.complete)
+    }
+
     func testBookmarksParserKeepsNetscapeFoldersAndDecodedTitles() {
         let html = #"""
         <DL><p>
@@ -450,14 +488,22 @@ final class ImportFileTests: XCTestCase {
         XCTAssertEqual(Profiles.shared.profile(personal.profileID).name, "Profile 1")
         XCTAssertEqual(Profiles.shared.profile(personal.profileID).home, personal.id)
         XCTAssertEqual(Pins.defs(work.id).map(\.home), ["https://favorite-work.example/"])
+        XCTAssertEqual(Pins.defs(work.id).map(\.name), ["Work inbox"])
+        XCTAssertEqual(Pins.defs(work.id).map(\.title), ["Work favourite"])
         XCTAssertEqual(Pins.defs(personal.id).map(\.home), ["https://favorite-personal.example/"])
+        XCTAssertEqual(Pins.defs(personal.id).map(\.name), [nil])
         // The window is in that space now: its pin is open beside the tabs.
         let workSession = browser.readRow(work.id)
         let workTabs = workSession.tabs.filter { $0.pin == nil }
         XCTAssertEqual(workTabs.map(\.url), ["https://work-one.example/", "https://work-two.example/"])
+        XCTAssertEqual(workTabs.map(\.name), ["Compiler notes", nil])
+        XCTAssertEqual(workTabs.map(\.title), ["One", "Two"])
         let research = try XCTUnwrap(workSession.groups?.first { $0.name == "Research" })
         XCTAssertEqual(workTabs.map(\.groupID), [research.id, research.id])
-        XCTAssertEqual(Session.read(space: personal.id).tabs.map(\.url), ["https://personal.example/"])
+        let personalTabs = Session.read(space: personal.id).tabs
+        XCTAssertEqual(personalTabs.map(\.url), ["https://personal.example/"])
+        XCTAssertEqual(personalTabs.map(\.name), ["Personal reading"])
+        XCTAssertEqual(personalTabs.map(\.title), ["Personal page"])
         let record = try XCTUnwrap(ImportRecords.of(source.name))
         XCTAssertEqual(record.spaces, 2)
         XCTAssertEqual(record.pinned, 5)
@@ -543,19 +589,19 @@ private func writeChromiumBookmarks(_ entries: [[String: Any]], to profile: URL)
 }
 
 private func makeArcSidebarFixture(workName: String, personalName: String) throws -> Data {
-    func tab(_ id: String, _ title: String, _ url: String) -> [String: Any] {
-        ["id": id, "title": title, "data": ["tab": ["savedURL": url, "savedTitle": title]]]
+    func tab(_ id: String, _ title: String, _ url: String, name: String? = nil) -> [String: Any] {
+        ["id": id, "title": name ?? title, "data": ["tab": ["savedURL": url, "savedTitle": title]]]
     }
 
     let items: [[String: Any]] = [
         ["id": "work-pins", "childrenIds": ["work-folder"]],
         ["id": "work-folder", "title": "Research", "data": ["list": [String: Any]()], "childrenIds": ["work-one", "work-two"]],
-        tab("work-one", "One", "https://work-one.example/"),
+        tab("work-one", "One", "https://work-one.example/", name: "Compiler notes"),
         tab("work-two", "Two", "https://work-two.example/"),
         ["id": "personal-pins", "childrenIds": ["personal-tab"]],
-        tab("personal-tab", "Personal page", "https://personal.example/"),
+        tab("personal-tab", "Personal page", "https://personal.example/", name: "Personal reading"),
         ["id": "default-favorites", "childrenIds": ["favorite-work"]],
-        tab("favorite-work", "Work favourite", "https://favorite-work.example/"),
+        tab("favorite-work", "Work favourite", "https://favorite-work.example/", name: "Work inbox"),
         ["id": "profile-favorites", "childrenIds": ["favorite-personal"]],
         tab("favorite-personal", "Personal favourite", "https://favorite-personal.example/"),
     ]

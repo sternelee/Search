@@ -67,7 +67,7 @@ struct SettingsPanel: View {
     @State private var worth: [String]?
 
     enum Page: String, CaseIterable, Identifiable {
-        case general, appearance, themes, tabs, browsing, spaces, terminal, passwords, privacy, ai,
+        case general, appearance, themes, tabs, browsing, spaces, terminal, signIns, passwords, privacy, ai,
              extensions, keyboard, about
         /// What the last update added or changed (WhatsNew.swift), at the
         /// top of the rail. Last here so the find field's order holds.
@@ -82,6 +82,7 @@ struct SettingsPanel: View {
             case .browsing: return "Browsing"
             case .spaces: return "Spaces & Pins"
             case .terminal: return "Terminal"
+            case .signIns: return "Sign-Ins"
             case .passwords: return "Passwords"
             case .privacy: return "Privacy"
             case .ai: return "AI"
@@ -100,6 +101,7 @@ struct SettingsPanel: View {
             case .browsing: return "globe"
             case .spaces: return "square.stack"
             case .terminal: return "terminal"
+            case .signIns: return "person.badge.key"
             case .passwords: return "key"
             case .privacy: return "hand.raised"
             case .ai: return "sparkles"
@@ -115,12 +117,17 @@ struct SettingsPanel: View {
         static func named(_ name: String) -> Page? {
             switch name.lowercased() {
             case "downloads": return .general
+            case "profiles": return .spaces
             case "shortcuts", "mouse": return .keyboard
             case "whatsnew", "new": return .whatsNew
+            case "signins", "sign-ins", "sign ins": return .signIns
             default: return Page(rawValue: name.lowercased())
             }
         }
         /// The rail's three blocks: the browser, your data and tools, About.
+        /// The rail's row a page lights: Sign-Ins has none of its own, it is
+        /// reached from Spaces & Pins › Spaces › Shared sign-ins.
+        var railPage: Page { self == .signIns ? .spaces : self }
         static var blocks: [[Page]] {
             [[.whatsNew, .general, .appearance, .themes, .tabs, .browsing, .spaces, .terminal],
              [.passwords, .privacy] + (AI.shipped ? [.ai] : []) + [.extensions, .keyboard],
@@ -143,7 +150,10 @@ struct SettingsPanel: View {
         Group {
             if asTab { tabbed } else { card }
         }
-        .onChange(of: browser.settingsFind) { _, _ in finding = true }
+        .onChange(of: browser.settingsFind) { _, _ in
+            if let tabID, browser.settingsQueries[tabID] == nil, found == nil { query = "" }
+            finding = true
+        }
         // Find a setting takes the keys as Settings opens, as System
         // Settings' search does: type a setting's name at once (#1611).
         // A turn later, once the tab has taken the window's keys.
@@ -154,9 +164,24 @@ struct SettingsPanel: View {
         .onChange(of: query) { _, words in
             if let tabID { browser.settingsQueries[tabID] = words.isEmpty ? nil : words }
         }
+        // Advanced open in a tab stays open when the tab is gone back to,
+        // so the place kept in it is still there.
+        .onAppear { if let tabID, let kept = browser.settingsAdvanced[tabID] { advancedOpen.formUnion(kept) } }
+        .onChange(of: advancedOpen) { _, open in
+            if let tabID { browser.settingsAdvanced[tabID] = open.isEmpty ? nil : open }
+        }
         .onAppear { if page == .whatsNew { sawNews() } }
         .onChange(of: page) { _, page in if page == .whatsNew { sawNews() } }
     }
+
+    /// Where this tab keeps how far down the section on screen was read:
+    /// none for the card or the find field's results.
+    private var scrollKey: String? {
+        guard asTab, let tabID, !searching else { return nil }
+        return SettingsPanel.scrollKey(tab: tabID, page: page)
+    }
+
+    static func scrollKey(tab: UUID, page: Page) -> String { "\(tab.uuidString)/\(page.rawValue)" }
 
     private func sawNews() {
         if worth == nil {
@@ -191,6 +216,7 @@ struct SettingsPanel: View {
 
     private func follow(_ asked: String?) {
         guard let asked, let wanted = Page.named(asked), wanted != .ai || AI.shipped, wanted != page else { return }
+        if found == nil { query = "" }
         page = wanted
     }
 
@@ -233,8 +259,8 @@ struct SettingsPanel: View {
                         .padding(.horizontal, 10).padding(.vertical, 7)
                 }
                 ForEach(block) { item in
-                    PageRow(page: item, on: !searching && (whiteAt ?? page) == item,
-                            under: !searching && (whiteAt ?? page) == item,
+                    PageRow(page: item, on: !searching && (whiteAt ?? page).railPage == item,
+                            under: !searching && (whiteAt ?? page).railPage == item,
                             count: searching ? counts[item] ?? 0 : nil,
                             dot: item == .whatsNew && newsDot) {
                         query = ""
@@ -247,7 +273,7 @@ struct SettingsPanel: View {
         }
         .backgroundPreferenceValue(RowSpots.self) { spots in
             GeometryReader { geo in
-                if let spot = spots[whiteAt ?? page] {
+                if let spot = spots[(whiteAt ?? page).railPage] {
                     let frame = geo[spot]
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Palette.ground)
@@ -452,6 +478,10 @@ struct SettingsPanel: View {
                     .padding(.horizontal, 24)
                     .frame(maxWidth: asTab ? SettingsPanel.column : .infinity)
                     .frame(maxWidth: .infinity)
+                    // A Settings tab gone back to opens as far down as it
+                    // was read, its own for each section (not the find
+                    // field's results, nor a row gone to from them).
+                    .modifier(SettingsScrollKept(browser: browser, key: scrollKey, goingTo: lit != nil))
                 }
                 .onAppear { if let lit { reader.scrollTo(lit, anchor: .center) } }
             }
@@ -487,6 +517,8 @@ struct SettingsPanel: View {
             }
         case .extensions:
             ExtensionsPage(browser: browser)
+        case .signIns:
+            SharedSignInsSettings(browser: browser, prefs: prefs)
         case .ai:
             if AI.shipped { AISettings(browser: browser, prefs: prefs) }
         case .whatsNew:
@@ -651,7 +683,7 @@ struct SettingsPanel: View {
         // A row with a switch of its own keeps it on the right, and its
         // lines that count go under it (Roomier tabs › Bigger pinned
         // squares, idea 1484).
-        let under = item.keys.isEmpty ? [] : SettingsIndex.lines(of: item.id).filter(shown)
+        let under = item.hasOwnControl ? SettingsIndex.lines(of: item.id).filter(shown) : []
         return VStack(alignment: .leading, spacing: 0) {
             SettingRow(
                 icon: item.icon,
@@ -814,7 +846,7 @@ struct SettingsPanel: View {
         // Always there now, with nothing to set: what the find field says.
         if item.kind == .note {
             Always()
-        } else if item.keys.isEmpty, !SettingsIndex.lines(of: item.id).isEmpty {
+        } else if !item.hasOwnControl, !SettingsIndex.lines(of: item.id).isEmpty {
             lines(of: item)
         } else {
             pageControl(item)
@@ -935,14 +967,18 @@ struct SettingsPanel: View {
                 if alert.runModal() == .alertFirstButtonReturn { icloud.erase() }
             }
         case "quit.confirm": Switch(on: $prefs.confirmsQuit)
+        case "markdown.local": Switch(on: $prefs.localMarkdown)
         case "downloads.folder":
             // With several profiles, each has its own line under the row.
             if !profiles.several {
                 Pill("Change…") { chooseFolder(from: prefs.downloads).map { prefs.downloads = $0 } }
             }
         case "downloads.ask": Switch(on: $prefs.asksWhereToSave)
+        case "downloads.rememberFolder": Switch(on: $prefs.remembersDownloadFolder)
+        case "downloads.twice": Switch(on: $prefs.warnsDownloadingTwice)
         case "downloads.button": Switch(on: $prefs.alwaysShowsDownloads)
         case "downloads.icons": Switch(on: $prefs.downloadIcons)
+        case "downloads.speed": Switch(on: $prefs.showsDownloadSpeed)
         case "downloads.screenshots": ScreenshotsSwitch(prefs: prefs)
         case "downloads.open":
             Picker("Open Downloads", selection: $prefs.downloadsOpening) {
@@ -974,6 +1010,7 @@ struct SettingsPanel: View {
         case "sidebar.hides": Switch(on: $prefs.sideHides)
         case "sidebar.slides": Switch(on: $prefs.slidesColumn)
         case "sidebar.foldIcons": Switch(on: $prefs.foldsToIcons)
+        case "sidebar.icons.pills": Switch(on: $prefs.openedIconPills)
         case "sidebar.icons.crossMiddle": Switch(on: $prefs.iconCrossInMiddle)
         case "sidebar.foldStays": Switch(on: $prefs.foldStaysPut)
         case "fold.saysOpenedBehind": Switch(on: $prefs.saysOpenedBehind)
@@ -990,7 +1027,10 @@ struct SettingsPanel: View {
         case "window.menuBarOver": Switch(on: $prefs.menuBarOverPage)
         case "window.squareFolded": Switch(on: $prefs.squareFolded)
         case "address.shown": Switch(on: $prefs.addressLine)
+        case "address.siteOnly": Switch(on: $prefs.siteOnlyAddress)
+        case "address.paneToolbars": Switch(on: $prefs.paneToolbars)
         case "address.floatingOnCommand": Switch(on: $prefs.floatingAddressOnCommand)
+        case "address.floatingOnClick": Switch(on: $prefs.floatingAddressOnClick)
         case "fold.loadingLine": Switch(on: $prefs.showsLoadingLine)
         case "scrollbars.fade": Switch(on: $prefs.scrollbarsFade)
         case "address.width": Segmented(options: AddressWidth.allCases.map { ($0, $0.title) }, selection: $prefs.addressWidth)
@@ -1019,16 +1059,35 @@ struct SettingsPanel: View {
                 get: { prefs.roomySquares },
                 set: { on in withAnimation(Motion.glide) { prefs.roomySquares = on } }
             ))
+        case "pins.corner":
+            Segmented(options: PinCorner.allCases.map { ($0, $0.title) },
+                      selection: Binding(get: { prefs.pinCorner },
+                                         set: { corner in withAnimation(Motion.quick) { prefs.pinCorner = corner } }))
+        case "pins.size":
+            Segmented(options: PinSize.allCases.map { ($0, $0.title) },
+                      selection: Binding(get: { prefs.pinSize },
+                                         set: { size in withAnimation(Motion.quick) { prefs.pinSize = size } }))
         case "sidebar.foldButton": Switch(on: $prefs.foldButton)
         case "sidebar.narrowIcons":
             Switch(on: Binding(
                 get: { prefs.narrowsToIcons },
                 set: { on in withAnimation(Motion.glide) { prefs.narrowsToIcons = on; if !on { prefs.narrowed = false } } }
             ))
+        case "sidebar.narrowIcons.helm":
+            Switch(on: Binding(
+                get: { prefs.stripHelm },
+                set: { on in withAnimation(Motion.glide) { prefs.stripHelm = on } }
+            ))
         case "sidebar.doorsUp":
             Switch(on: Binding(
                 get: { prefs.doorsUp },
                 set: { on in withAnimation(Motion.glide) { prefs.doorsUp = on } }
+            ))
+        case "sidebar.still": Switch(on: $prefs.columnStill)
+        case "sidebar.evenHelm":
+            Switch(on: Binding(
+                get: { prefs.evenHelm },
+                set: { on in withAnimation(Motion.glide) { prefs.evenHelm = on } }
             ))
         case "extensions.atAddress":
             Switch(on: Binding(
@@ -1059,6 +1118,7 @@ struct SettingsPanel: View {
             ))
         case "motion.instant": Switch(on: $prefs.instantMotion)
         case "motion.downloads": Switch(on: $prefs.animatesDownloads)
+        case "motion.snappySpaces": Switch(on: $prefs.snappySpaces)
         case "note.split": Always()
         default: EmptyView()
         }
@@ -1083,6 +1143,7 @@ struct SettingsPanel: View {
         case "tabs.keepWindow": Switch(on: $prefs.keepWindowAfterLast)
         case "tabs.closeWindowWithPage": Switch(on: $prefs.closesWindowWithLastPage)
         case "tabs.closeUnderField": Switch(on: $prefs.closeUnderField)
+        case "tabs.closeGroupedTabs": Switch(on: $prefs.closesGroupedTabs)
         case "tabs.closeGoesBack": Switch(on: $prefs.closeGoesBack)
         case "home.tiles": Switch(on: $prefs.homeTiles)
         case "tabs.switcherBehindFirst": Switch(on: $prefs.switcherBehindFirst)
@@ -1097,6 +1158,7 @@ struct SettingsPanel: View {
             .pickerStyle(.menu)
             .fixedSize()
         case "tabs.mirror": Switch(on: $prefs.mirrorsTabs)
+        case "tabs.livePages": Switch(on: $prefs.movesLivePages)
         case "tabs.lazy": Switch(on: $prefs.lazyTabs)
         case "tabs.sleep":
             VStack(alignment: .leading, spacing: 7) {
@@ -1108,9 +1170,11 @@ struct SettingsPanel: View {
             }
         case "tabs.sleep.dim": Switch(on: $prefs.dimsSleepingTabs)
         case "tabs.sleep.dimWaitingPins": Switch(on: $prefs.dimsWaitingPins)
+        case "tabs.keepAwakeRing": Switch(on: $prefs.ringsKeptAwakeTabs)
         case "tabs.sleep.selfSaving": Switch(on: $prefs.sleepsSelfSaving)
         case "pins.colours": Switch(on: $prefs.pinColours)
         case "tabs.memory": Switch(on: $prefs.showsTabMemory)
+        case "tabs.pullRequestStatus": Switch(on: $prefs.showsPullRequestStatus)
         case "tabs.close.after":
             Picker("", selection: $prefs.tabLife) {
                 ForEach(TabLife.allCases) { life in
@@ -1121,6 +1185,8 @@ struct SettingsPanel: View {
             .pickerStyle(.menu)
             .fixedSize()
         case "tabs.shortcuts": Switch(on: $prefs.showsTabShortcuts)
+        case "tabs.groupColourBelow": Switch(on: $prefs.showsGroupColourBelowTabs)
+        case "tabs.copySelectedAddresses": Switch(on: $prefs.copiesSelectedTabAddresses)
         case "tabs.address":
             Switch(on: Binding(
                 get: { prefs.showsAddress },
@@ -1172,9 +1238,10 @@ struct SettingsPanel: View {
                         .opacity(draftProblem == nil ? 1 : 0.4)
                 }
             }
-        case "links.little": Switch(on: $prefs.littleLinks)
+        case "links.little": ExternalLinkDestination(little: $prefs.littleLinks, usesSpaces: prefs.usesSpaces)
         case "links.little.tabs": Switch(on: $prefs.linksFindTabs)
         case "float.style": Segmented(options: FloatStyle.allCases.map { ($0, $0.title) }, selection: $prefs.floatStyle)
+        case YouTubePiPSkip.key: Switch(on: $prefs.floatYouTubeSkipAd)
         case "float.own":
             Segmented(options: FloatOwn.allCases.map { ($0, $0.title) }, selection: $prefs.floatOwn, wide: true)
                 .frame(maxWidth: 340)
@@ -1198,6 +1265,7 @@ struct SettingsPanel: View {
         case "pages.120": Segmented(options: FastPages.allCases.map { ($0, $0.title) }, selection: $prefs.fastPages)
         case "sites.styles": SiteStylesControl(prefs: prefs)
         case "sites.scripts": UserScriptsControl(prefs: prefs)
+        case "find.center": Switch(on: $prefs.findCenters)
         case "pages.capture.copyOnly": Switch(on: $prefs.copiesCapturesOnly)
         case "hiding.shapes": Switch(on: $prefs.hidingShapes)
         case "autocorrect": Switch(on: $prefs.autocorrect)
@@ -1226,18 +1294,23 @@ struct SettingsPanel: View {
                 .disabled(!arcHere)
                 .opacity(arcHere ? 1 : 0.4)
         case "spaces": Switch(on: $prefs.usesSpaces)
+        case "signins.manage": Pill("Choose…") { query = ""; page = .signIns }
         case "spaces.commandNumbers": Switch(on: $prefs.spacesOnCommand)
         case "profiles": Pill("New Profile…") { ProfileMenu.askNew() }
+        case "profiles.extensions": Switch(on: $prefs.profileExtensions)
         case "profiles.oneWindow": Switch(on: $prefs.profilesInOneWindow)
         case "spaces.links": Switch(on: $prefs.sendsLinksToSpaces)
         case "spaces.buttons": Switch(on: $prefs.spaceButtons)
         case "spaces.dots": Switch(on: $prefs.spaceDots)
+        case "spaces.plus": Switch(on: $prefs.spacePlus)
         case "spaces.heading": Switch(on: $prefs.spaceHeading)
+        case "spaces.wrap": Switch(on: $prefs.wrapSpaces)
         case "spaces.spread": Switch(on: $prefs.spreadDoor)
         case "spaces.spreadPages": Switch(on: $prefs.spreadPages)
         case "links.ask": Switch(on: $prefs.asksSpaceForLinks)
         case "pins.sameTab": Switch(on: $prefs.pinsSameTab)
         case "pins.list": Switch(on: $prefs.listsPins)
+        case "pins.listedTiles": Switch(on: $prefs.listedPinsTiles)
         case "pins.folderPeek": Switch(on: $prefs.pinFolderPeek)
         case "tabs.preview": Switch(on: $prefs.tabPreviews)
         case "pins.slash": Switch(on: $prefs.pinSlash)
@@ -1267,10 +1340,12 @@ struct SettingsPanel: View {
         case "passwords.open": Pill("Open…") { browser.lead(to: InternalPage(.passwords)) }
         case "passwords.save": Switch(on: $prefs.savesPasswords)
         case "passwords.fill": Switch(on: $prefs.fillsPasswords)
+        case "passwords.messages": Switch(on: $prefs.offersMessageCodes)
         case "passwords.fill.prove": Switch(on: $prefs.asksBeforeFilling)
         case "passkeys": Switch(on: $prefs.passkeys)
         case "passwords.apple": Switch(on: $prefs.applePasswords)
         case "passwords.apple.keep": Switch(on: $prefs.appleStaysConnected)
+        case "passwords.apple.save": Switch(on: $prefs.savesToApplePasswords)
         // Turned on, macOS is asked whether Search may read Contacts; a no,
         // or no card of yours, leaves it off and says why.
         case "contacts.fill":
@@ -1310,7 +1385,11 @@ struct SettingsPanel: View {
             }
         case "notifications.ask": Switch(on: $prefs.siteNotifications)
         case "privacy.forget": Pill("Forget choices") { browser.forgetCaptureChoices() }
-        case "clear.history": Pill("Clear…") { browser.clearBrowsingData() }
+        case "clear.history":
+            HStack(spacing: 8) {
+                Pill("Export…") { browser.exportHistory() }
+                Pill("Clear…") { browser.clearBrowsingData() }
+            }
         case "clear.cookies": Pill("Sign out of everything") { browser.clearSites() }
         case "clear.cache": Pill("Clear") { browser.clearCache() }
         default: EmptyView()
@@ -1342,6 +1421,7 @@ struct SettingsPanel: View {
         case "swipe.taps": Switch(on: $prefs.swipeTaps)
         case "autoscroll": Switch(on: $prefs.autoScroll)
         case "wheel.smooth": Switch(on: $prefs.wheelGlides)
+        case "wheel.zoom": Switch(on: $prefs.wheelZoom)
         case "launcher.on": Switch(on: $prefs.launcher)
         case "launcher.key": LauncherKeyBox(prefs: prefs)
         case "launcher.little": Switch(on: $prefs.launcherLittle)
@@ -1378,7 +1458,7 @@ struct SettingsPanel: View {
             keywordEditor
             // What ⌘T opens to, and the way back after an extension took
             // it. Only there while an extension offers a page.
-            if !searched { HomePageLine() }
+            if !searched { HomePageLine(profile: browser.profileID) }
         case "shield":
             if let trouble = shield.trouble {
                 Rule()
@@ -1444,7 +1524,7 @@ struct SettingsPanel: View {
         case "downloads.folder":
             ProfileDownloads(prefs: prefs).under()
         case "profiles":
-            if !searched {
+            if !searched || searching {
                 ProfileList(browser: browser)
                     .under()
             }
@@ -1634,8 +1714,11 @@ struct SettingsPanel: View {
 
     /// Says so when a password manager extension has taken the saving over.
     private var savingDetail: String {
-        if #available(macOS 15.4, *), let name = Extensions.shared.passwordSavingTakenBy {
+        if #available(macOS 15.4, *), let name = Extensions.of(browser.profileID).passwordSavingTakenBy {
             return "\(name) does the saving; it asked Search not to offer"
+        }
+        if prefs.applePasswords, prefs.savesToApplePasswords {
+            return "New accounts go to Apple Passwords after you confirm"
         }
         return "Asked once per site, never again for a site you refuse"
     }
@@ -2199,6 +2282,21 @@ struct EarlierChoices: View {
     }
 }
 
+private struct ExternalLinkDestination: View {
+    @Binding var little: Bool
+    let usesSpaces: Bool
+
+    var body: some View {
+        Picker("Open links from other apps in", selection: $little) {
+            Text("Small window").tag(true)
+            Text(usesSpaces ? "Tab in last-used space" : "Browser tab").tag(false)
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize()
+    }
+}
+
 struct SettingRow<Control: View>: View {
     let icon: String
     let title: String
@@ -2624,31 +2722,44 @@ struct Pill: View {
     let title: String
     var filled = false
     var tint: Color = Palette.ink
+    /// In Liquid Glass, for a line with no ground of its own (LittleGlass).
+    var glass = false
     let action: () -> Void
 
     @State private var hovering = false
 
-    init(_ title: String, filled: Bool = false, tint: Color = Palette.ink, action: @escaping () -> Void) {
+    init(_ title: String, filled: Bool = false, tint: Color = Palette.ink, glass: Bool = false, action: @escaping () -> Void) {
         self.title = title
         self.filled = filled
         self.tint = tint
+        self.glass = glass
         self.action = action
     }
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 11.5))
-                .foregroundStyle(filled ? Palette.ground : tint)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(filled ? Palette.ink : (hovering ? Palette.hover : Palette.ground), in: Capsule())
-                .overlay(Capsule().strokeBorder(filled ? .clear : Palette.hairline, lineWidth: 1))
-                .contentShape(Capsule())
+            if glass {
+                label
+                    .background(hovering ? Palette.hover : .clear, in: Capsule())
+                    .modifier(LittleGlass.Capsuled())
+            } else {
+                label
+                    .background(filled ? Palette.ink : (hovering ? Palette.hover : Palette.ground), in: Capsule())
+                    .overlay(Capsule().strokeBorder(filled ? .clear : Palette.hairline, lineWidth: 1))
+            }
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .animation(Motion.quick, value: hovering)
+    }
+
+    private var label: some View {
+        Text(title)
+            .font(.system(size: 11.5))
+            .foregroundStyle(filled ? Palette.ground : tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .contentShape(Capsule())
     }
 }
 
@@ -2791,6 +2902,23 @@ struct LabelledSwitch: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(Palette.muted)
             Switch(on: $on)
+        }
+    }
+}
+
+
+/// A Settings tab's scroll view, kept where it was read to under `key`;
+/// not taken back there when it opens on a row gone to (`goingTo`).
+private struct SettingsScrollKept: ViewModifier {
+    let browser: Browser
+    let key: String?
+    var goingTo = false
+
+    func body(content: Content) -> some View {
+        // Always there, so a key coming or going never makes the section
+        // a new view (it would lose its place, and its state, itself).
+        content.scrollKept(goingTo ? nil : key.flatMap { browser.settingsScrolls[$0] }) { offset in
+            if let key { browser.settingsScrolls[key] = offset }
         }
     }
 }

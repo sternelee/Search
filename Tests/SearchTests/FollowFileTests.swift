@@ -24,7 +24,7 @@ final class FollowFileTests: XCTestCase {
             .map { String($0.prefix { $0.isLetter || $0.isNumber }) })
         XCTAssertEqual(read, [
             "look", "navigationLeft", "sidebar", "sidePosition", "sideHides", "roomyTabs", "sideIcons", "sideWidth",
-            "sidePanelWidth", "cards", "glyph", "tabsGive", "showsTabShortcuts", "bookmarksBar", "alwaysShowsDownloads",
+            "sidePanelWidth", "cards", "glyph", "tabsGive", "showsTabShortcuts", "copiesSelectedTabAddresses", "showsGroupColourBelowTabs", "showsPullRequestStatus", "bookmarksBar", "alwaysShowsDownloads",
             "foldsToIcons", "instantMotion", "compactStrip",
             // Look and layout settings added since, each read again as it was
             // added: the column's slide, buttons at the top, the card in full
@@ -39,6 +39,8 @@ final class FollowFileTests: XCTestCase {
             // The column narrowed to icons, and the sidebar button beside the
             // window's buttons (#1360, #1351).
             "narrowed", "narrowsToIcons", "foldButton",
+            // Back, forward and reload in that strip (X, 15 Dec).
+            "stripHelm",
             // Only ⌘S brings the folded column back.
             "foldStaysPut",
             // Icons only: the close button in the middle of the tile (#1972).
@@ -76,6 +78,20 @@ final class FollowFileTests: XCTestCase {
             "extensionsAtAddress",
             // Bigger pinned squares with Roomier tabs (idea 1484).
             "roomySquares",
+            // Arc's address bar: only the site, and a row on each page of a split.
+            "siteOnlyAddress", "paneToolbars", "floatingAddressOnClick",
+            // Back, forward and reload spaced out in their own row (#2335).
+            "evenHelm",
+            // The empty column under the tabs keeps the window still (#2475).
+            "columnStill",
+            // ⌘ and the wheel zoom the page (#2451).
+            "wheelZoom",
+            // Pinned squares' size and corners (#2524).
+            "pinCorner", "pinSize",
+            // A ring on kept-awake tabs (#2453).
+            "ringsKeptAwakeTabs",
+            // The opened icons as one pill per tab (#2483).
+            "openedIconPills",
         ])
     }
 

@@ -187,7 +187,8 @@ enum SyncMerge {
 
 /// The parts of a space that sync: what it is called and looks like, and
 /// whether it has sign-ins of its own. Never its cookies, sign-ins, tabs
-/// or downloads folder.
+/// or downloads folder. A Mac's own sign-ins stay its own: only the state
+/// a space was first synced with goes, as a store can't move with the tabs.
 struct SyncedSpace: Codable, Equatable {
     var name: String
     var colour: Int
@@ -211,6 +212,21 @@ struct SyncedPinFolder: Codable, Equatable {
     var name: String
     var parent: UUID?
     var feed: URL?
+    var color: Int?
+}
+
+extension SyncedPinFolder {
+    private enum Keys: String, CodingKey { case name, parent, feed, color }
+
+    /// A color that doesn't read (another type, too large) is None, never
+    /// the folder: a folder that doesn't decode would be dropped by the merge.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        name = try c.decode(String.self, forKey: .name)
+        parent = try c.decodeIfPresent(UUID.self, forKey: .parent)
+        feed = try c.decodeIfPresent(URL.self, forKey: .feed)
+        color = try? c.decodeIfPresent(Int.self, forKey: .color)
+    }
 }
 
 /// A bookmark or a folder (no url), without its place: the folder that
@@ -239,8 +255,8 @@ enum SyncItems {
     static func strengthKey(_ id: UUID) -> String { "strength:" + id.uuidString }
 
     /// One profile's spaces, as items. Whether a space has sign-ins of its
-    /// own is what was agreed when it was first synced (`base`), never
-    /// changed after: a store can't change under a space's open tabs.
+    /// own goes with it when it is first synced; after that each Mac keeps
+    /// its own, as a store can't change under another Mac's open tabs.
     static func spaces(_ list: [Space], base: [String: String] = [:]) -> [String: String] {
         var out: [String: String] = [:]
         for space in list {
@@ -257,8 +273,9 @@ enum SyncItems {
 
     /// The spaces the merged items say there are: names, colours and icons
     /// as merged, in the merged order; what is only this Mac's — the
-    /// downloads folder — kept; whether one has its own sign-ins is never
-    /// changed once it is made. `home` is never taken away.
+    /// downloads folder — kept; whether one has its own sign-ins is kept
+    /// from this Mac too, changed only from its menu here. `home` is never
+    /// taken away.
     static func applySpaces(_ live: [String: String], to local: [Space], profile: UUID, home: UUID) -> [Space] {
         var found: [String: SyncedSpace] = [:]
         for (key, text) in live where key.hasPrefix("space:") {
@@ -391,7 +408,8 @@ enum SyncItems {
         var out: [String: String] = [:]
         for (space, folders) in bySpace where !folders.isEmpty {
             for folder in folders {
-                out[pinFolderKey(space, folder.id)] = SyncMerge.text(SyncedPinFolder(name: folder.name, parent: folder.parent, feed: folder.feed))
+                let value = SyncedPinFolder(name: folder.name, parent: folder.parent, feed: folder.feed, color: folder.color)
+                out[pinFolderKey(space, folder.id)] = SyncMerge.text(value)
             }
             out[pinFoldersOrder(space)] = SyncMerge.text(folders.map(\.id.uuidString))
         }
@@ -415,7 +433,8 @@ enum SyncItems {
         return SyncMerge.ordered(Set(found.keys), order: order, fallback: local.map(\.id.uuidString)).compactMap { text in
             guard let id = UUID(uuidString: text), let synced = found[text] else { return nil }
             let mine = local.first { $0.id == id }
-            var folder = PinFolder(id: id, name: synced.name, parent: synced.parent, collapsed: mine?.collapsed ?? false, feed: synced.feed)
+            var folder = PinFolder(id: id, name: synced.name, parent: synced.parent, collapsed: mine?.collapsed ?? false,
+                                   feed: synced.feed, color: synced.color)
             folder.items = synced.feed != nil && mine?.feed == synced.feed ? mine?.items : nil
             return folder
         }

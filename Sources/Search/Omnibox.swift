@@ -22,6 +22,7 @@ final class FieldState: ObservableObject {
 struct Omnibox: View {
     @ObservedObject var browser: Browser
     @ObservedObject private var typing: FieldState
+    @ObservedObject private var prefs: Preferences
     /// Raised over a page by ⌘L, rather than standing on an empty tab.
     let over: Bool
 
@@ -29,6 +30,7 @@ struct Omnibox: View {
     /// that `field` lays out — so the list can sit below it without being
     /// stacked with it.
     private static let fieldHeight: CGFloat = 22 + 14 * 2
+    private static let centrePadding: CGFloat = 60
 
     @State private var shake: CGFloat = 0
     @State private var refused = false
@@ -58,6 +60,7 @@ struct Omnibox: View {
         self.squareTop = squareTop
         self.browser = browser
         self.typing = browser.typing
+        self.prefs = browser.prefs
         self.over = over
         self.fitted = fitted
         self.tab = tab
@@ -65,18 +68,16 @@ struct Omnibox: View {
     }
 
     var body: some View {
+        let tuning = !over && listOnly == nil ? Self.themedTuning(prefs, high: high) : nil
         Group {
             if let width = listOnly {
                 if browser.fieldShowing, !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil {
                     list.frame(width: width)
                 }
-            } else if fitted {
+            } else if fitted || high || tuning != nil {
                 GeometryReader { geometry in
-                    content(width: min(Metrics.fieldWidth, max(0, geometry.size.width - 28)))
-                }
-            } else if high {
-                GeometryReader { geometry in
-                    content(width: min(Metrics.fieldWidth, max(0, geometry.size.width - 28)), top: geometry.size.height * 0.24)
+                    let layout = Self.fieldLayout(in: geometry.size, tuning: tuning, high: high)
+                    content(width: layout.width, top: layout.top, scale: layout.scale)
                 }
             } else {
                 content(width: Metrics.fieldWidth)
@@ -85,9 +86,36 @@ struct Omnibox: View {
         .allowsHitTesting(browser.fieldShowing)
     }
 
+    static func themedTuning(_ prefs: Preferences, high: Bool) -> HomeTuning? {
+        !high && HomeBackground.behind(prefs) ? prefs.homeTuning : nil
+    }
+
+    /// The field and the bottom edge the grid and tiles hang from.
+    static func fieldLayout(in page: CGSize, tuning: HomeTuning?, high: Bool = false)
+    -> (width: CGFloat, top: CGFloat?, bottom: CGFloat, scale: CGFloat) {
+        let scale = tuning?.fieldSize.scale ?? 1
+        let height = fieldHeight * scale
+        let top = high || tuning?.fieldPosition == .upper ? page.height * 0.24 : nil
+        let bottom = top.map { $0 + height } ?? (page.height - centrePadding + height) / 2
+        return (width(in: page.width, scale: scale), top, bottom, scale)
+    }
+
+    /// The field's width in room that wide: its usual width, or the room
+    /// less a margin on either side when that is narrower.
+    static func width(in room: CGFloat, scale: CGFloat = 1) -> CGFloat {
+        min(Metrics.fieldWidth * scale, max(0, room - 28))
+    }
+
+    /// Centred on a window that wide, the field and its list stand clear of
+    /// a column that wide at the window's side, with a margin (#2254).
+    static func clearsColumn(window: CGFloat, column: CGFloat) -> Bool {
+        guard column > 0 else { return true }
+        return (window - width(in: window)) / 2 >= column + 14
+    }
+
     /// `top`: the field that far down from the top, rather than a little
     /// above the middle.
-    private func content(width: CGFloat, top: CGFloat? = nil) -> some View {
+    private func content(width: CGFloat, top: CGFloat? = nil, scale: CGFloat = 1) -> some View {
         ZStack(alignment: top == nil ? .center : .top) {
             // Keep the container mounted: only the field scales, while the
             // page's cover fades without pulling its edges into view. Not
@@ -120,7 +148,7 @@ struct Omnibox: View {
                 let showsList = !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil
                 let showsTiles = over && HomeTiles.showing(browser)
 
-                field
+                field(scale: scale)
                     .frame(width: width)
                 // The list hangs below the field rather than stacking with it,
                 // so a list that grows never lifts the field out from under
@@ -142,13 +170,13 @@ struct Omnibox: View {
                                     .transition(.opacity)
                             }
                         }
-                        .offset(y: Self.fieldHeight + (showsList ? 8 : 12))
+                        .offset(y: Self.fieldHeight * scale + (showsList ? 8 : 12))
                     }
                 }
                 // Lifted a little above centre: dead centre reads as low,
                 // because the strip at the top isn't part of what the eye is
                 // measuring.
-                .padding(.bottom, top == nil ? 60 : 0)
+                .padding(.bottom, top == nil ? Self.centrePadding : 0)
                 .padding(.top, top ?? 0)
                 .transition(.scale(scale: 0.97).combined(with: .opacity))
                 // The list's arrival and its leaving are animated from here,
@@ -161,21 +189,22 @@ struct Omnibox: View {
                 .animation(Motion.settle, value: refused)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: top == nil || high ? .center : .top)
     }
 
-    private var field: some View {
-        HStack(spacing: 8) {
+    private func field(scale: CGFloat) -> some View {
+        let clarity = over ? 0 : Self.themedTuning(prefs, high: high)?.fieldClarity ?? 0
+        return HStack(spacing: 8) {
             if let site = browser.siteChip {
                 SiteChip(site: site)
                     .transition(.scale(scale: 0.9, anchor: .leading).combined(with: .opacity))
             }
-            AddressField(browser: browser, tab: tab)
+            AddressField(browser: browser, tab: tab, size: 15.5 * scale)
         }
             .animation(Motion.quick, value: browser.siteChip)
-            .frame(height: 22)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
+            .frame(height: 22 * scale)
+            .padding(.horizontal, 22 * scale)
+            .padding(.vertical, 14 * scale)
             .background {
                 ZStack {
                     // A slow, almost invisible breath under the field. It is
@@ -186,18 +215,23 @@ struct Omnibox: View {
                     // picture as a white or dark smudge (idea 952).
                     UnlessThemed(over: over) { Breath() }
 
-                    PanelGround(glassy: browser.glassy, style: browser.prefs.glassStyle, cornerRadius: 14)
+                    // Settings › Themes › Transparency: never past 70%, so
+                    // what is typed on it still reads over any picture.
+                    PanelGround(glassy: browser.glassy, style: browser.prefs.glassStyle, cornerRadius: 14 * scale)
+                        .opacity(1 - clarity * 0.7)
                 }
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 14 * scale, style: .continuous)
                     .strokeBorder(
                         refused ? Color.red.opacity(0.35) : Palette.hairline,
                         lineWidth: 1
                     )
                     .allowsHitTesting(false)
             )
-            .shadow(color: .black.opacity(0.06), radius: 24, y: 8)
+            // Under a see-through field the shadow would show through as a smudge.
+            .shadow(color: .black.opacity(0.06 * (1 - clarity)), radius: 24, y: 8)
+            .animation(Motion.settle, value: clarity)
             .modifier(Shake(travel: shake))
             .onAppear {
                 shake = 0
@@ -277,6 +311,10 @@ struct Omnibox: View {
                         } else {
                             symbol("magnifyingglass")
                         }
+                    case .command(.openBlankTab):
+                        symbol("return")
+                    case .command(.extensionButton):
+                        symbol("puzzlepiece.extension")
                     case .command:
                         symbol("command")
                     case .searched:
@@ -617,9 +655,16 @@ struct AddressField: NSViewRepresentable {
             guard let coordinator, let field else { return false }
             return coordinator.wantsKeys(field)
         }
+        field.isNewTabField = { [weak coordinator = context.coordinator] in
+            guard let browser = coordinator?.browser, browser.fieldShowing, !browser.editingInline else { return false }
+            return browser.fieldMode == .blank || browser.fieldMode == .newTab
+        }
         field.canPasteAndGo = { [weak field] in field?.wanted?() == true }
         field.pasteAndGo = { [weak coordinator = context.coordinator] url in
             coordinator?.browser.submit(address: url)
+        }
+        field.copyExpandedAddress = { [weak coordinator = context.coordinator] text, selection in
+            coordinator?.browser.copiedFieldAddress(text, selection: selection)
         }
         field.isBordered = false
         field.drawsBackground = false
@@ -627,6 +672,7 @@ struct AddressField: NSViewRepresentable {
         field.font = .systemFont(ofSize: size)
         field.textColor = Palette.NS.ink
         field.lineBreakMode = .byClipping
+        field.cell?.baseWritingDirection = .leftToRight
         field.cell?.usesSingleLineMode = true
         field.cell?.wraps = false
         // Scrolls with the caret, so a long address can be read and edited
@@ -681,6 +727,11 @@ struct AddressField: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.browser = browser
         coordinator.tab = tab
+        if takesKeys,
+           Self.shown.object(forKey: browser)?.wanted?() != true,
+           tab == nil || tab == browser.activeID {
+            Self.shown.setObject(field, forKey: browser)
+        }
 
         // Only when something other than typing changed it — ⌘L arriving with
         // an address, a walk through the list, a submit clearing it.
@@ -698,7 +749,9 @@ struct AddressField: NSViewRepresentable {
         }
 
         let words = Self.placeholderWords(for: browser)
-        if coordinator.placeheld != words {
+        let resized = field.font?.pointSize != size
+        if resized { field.font = .systemFont(ofSize: size) }
+        if resized || coordinator.placeheld != words {
             coordinator.placeheld = words
             field.placeholderAttributedString = Self.placeholder(words, size: size)
             field.setAccessibilityLabel(Self.accessibilityName(for: browser))
@@ -744,6 +797,8 @@ struct AddressField: NSViewRepresentable {
     /// until it was clicked. Now the request waits for the window.
     final class Field: WebsiteAddressField {
         var arrived: (() -> Void)?
+        var isNewTabField: (() -> Bool)?
+        private var cursorExitArea: NSTrackingArea?
         /// Where the caret was as the field last let go of the keys.
         var leftAt: NSRange?
         /// How the selection looked then, for the keys given back.
@@ -759,6 +814,24 @@ struct AddressField: NSViewRepresentable {
         private var lostWithoutAsking = false
         /// The coordinator explicitly handed focus off (e.g. Tab to Home tiles).
         var handedOff = false
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let cursorExitArea { removeTrackingArea(cursorExitArea) }
+            let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInActiveApp],
+                                      owner: self, userInfo: nil)
+            addTrackingArea(area)
+            cursorExitArea = area
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            // The page's cursor ground already surrounds the field, so
+            // leaving the text editor need not enter another cursor rect.
+            guard isNewTabField?() == true, NSCursor.current == .iBeam,
+                  !bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+            NSCursor.arrow.set()
+        }
 
         override func textDidEndEditing(_ note: Notification) {
             if let editor = note.object as? NSTextView {
@@ -962,6 +1035,7 @@ struct AddressField: NSViewRepresentable {
             textView: NSTextView,
             doCommandBy command: Selector
         ) -> Bool {
+            let defaultOrNoPick = browser.picked == nil || browser.blankTabPickedByDefault
             switch command {
             case #selector(NSResponder.insertNewline(_:)):
                 browser.submit()
@@ -978,7 +1052,8 @@ struct AddressField: NSViewRepresentable {
                 return true
             case #selector(NSResponder.moveUp(_:)):
                 if HomeTiles.showing(browser), HomeTiles.count(browser) > 0,
-                   browser.picked == nil {
+                   defaultOrNoPick {
+                    browser.picked = nil
                     (control as? Field)?.handedOff = true
                     NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
                 } else {
@@ -986,12 +1061,14 @@ struct AddressField: NSViewRepresentable {
                 }
                 return true
             case #selector(NSResponder.moveRight(_:)) where textView.string.isEmpty && browser.typed.isEmpty
-                && browser.picked == nil && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
+                && defaultOrNoPick && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
+                browser.picked = nil
                 (control as? Field)?.handedOff = true
                 NotificationCenter.default.post(name: HomeTiles.focusFirst, object: browser)
                 return true
             case #selector(NSResponder.moveLeft(_:)) where textView.string.isEmpty && browser.typed.isEmpty
-                && browser.picked == nil && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
+                && defaultOrNoPick && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
+                browser.picked = nil
                 (control as? Field)?.handedOff = true
                 NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
                 return true
@@ -1088,6 +1165,7 @@ class WebsiteAddressField: RoomyField {
         // This initializer builds the text storage and layout machinery.
         let editor = AddressEditor(frame: .zero)
         editor.isFieldEditor = true
+        editor.baseWritingDirection = .leftToRight
         editor.field = self
         return editor
     }()

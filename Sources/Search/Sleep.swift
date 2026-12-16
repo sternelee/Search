@@ -202,13 +202,36 @@ extension Browser {
     /// looked at once more a little later.
     func sleepShut(again: Bool = true) {
         guard prefs.sleepsTabs, shut else { return }
-        var loading = false
-        for tab in tabs + parkedTabs {
-            if awake(because: tab) == "still loading" { loading = true }
-            sleep(tab)
-        }
+        let all = tabs + parkedTabs
+        let loading = all.contains { awake(because: $0) == "still loading" }
+        // One after another, as sleepIdle goes, not all at once: each is
+        // pictured at the screen's pixels first. A call while they're going
+        // (Windows.closing's, 2 s on, or the one for pages still loading)
+        // adds what isn't queued yet, and the window back stops it.
+        let going = shutting != nil
+        shutting = (shutting ?? []) + all.filter { tab in !tab.asleep && shutting?.contains { $0 === tab } != true }
+        if !going { sleepNextShut() }
         guard again, loading else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.sleepShut(again: false) }
+    }
+
+    /// The next of `shutting`, once the one before has gone to sleep or has
+    /// had a few seconds to; a page that never answers holds up the rest
+    /// for a moment at most.
+    private func sleepNextShut() {
+        guard shut, let tab = shutting?.first else {
+            shutting = nil
+            return
+        }
+        shutting?.removeFirst()
+        var moved = false
+        let onward = { [weak self] in
+            guard !moved else { return }
+            moved = true
+            self?.sleepNextShut()
+        }
+        sleep(tab) { _ in onward() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { onward() }
     }
 
     /// The window back after `sleepShut`: the tabs it shows wake, the others
@@ -426,8 +449,8 @@ extension Browser {
                         }
                         if typed, keepsTyped(tab) { done?(Browser.typedReason); return }
                         if let reason = self.awake(because: tab, byHand: byHand) { done?(reason); return }
-                        KeptSession.remember(storage, for: tab, in: self)
-                        KeptPlace.remember(place, for: tab, in: self)
+                        tab.sleepingSession = storage
+                        tab.sleepingPlace = place
                         tab.sleep(picture: picture, showingConfirmation: byHand)
                         done?("asleep")
                     }
@@ -522,9 +545,6 @@ final class KeptPicture: @unchecked Sendable {
 // functions used, and storage is the same in every world.
 @MainActor
 enum KeptSession {
-    /// What each sleeping tab's page had: `[origin, [[key, value], …]]` as JSON.
-    private static var kept: [UUID: String] = [:]
-
     /// Past this, a page's storage isn't kept: about half a megabyte.
     static let cap = 512 * 1024
 
@@ -549,17 +569,10 @@ enum KeptSession {
         }
     }
 
-    /// Publish the captured state only if the tab actually goes to sleep.
-    static func remember(_ storage: String?, for tab: Tab, in browser: Browser) {
-        let open = Set((browser.tabs + browser.parkedTabs).map(\.id))
-        kept = kept.filter { open.contains($0.key) }
-        kept[tab.id] = storage
-    }
-
     /// For the woken tab's next document (Tab.arm), ahead of its scripts:
     /// only for the same origin, and only into a session that's still empty.
     static func script(for tab: Tab) -> String? {
-        guard let json = kept[tab.id] else { return nil }
+        guard let json = tab.sleepingSession else { return nil }
         return """
             (() => {
               try {
@@ -575,8 +588,8 @@ enum KeptSession {
     /// answer says the tab should arm again without it. A blank page on the
     /// way there doesn't count.
     static func committed(_ tab: Tab) -> Bool {
-        guard kept[tab.id] != nil, let url = tab.built?.url, url.absoluteString != "about:blank" else { return false }
-        kept[tab.id] = nil
+        guard tab.sleepingSession != nil, let url = tab.built?.url, url.absoluteString != "about:blank" else { return false }
+        tab.sleepingSession = nil
         return true
     }
 }
@@ -598,9 +611,6 @@ enum KeptSession {
 // in the tab (dropped as it commits, like KeptSession). Held in memory only.
 @MainActor
 enum KeptPlace {
-    /// Each sleeping tab's `[address, path, classes, top, left]` as JSON.
-    private static var kept: [UUID: String] = [:]
-
     private static let read = """
         (() => {
           try {
@@ -609,7 +619,8 @@ enum KeptPlace {
             const walk = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
             for (let el = walk.currentNode, n = 0; el && n < 60000; el = walk.nextNode(), n++) {
               if (el === document.body || el === document.documentElement) continue;
-              if (!(el.scrollTop > 0 || el.scrollLeft > 0)) continue;
+              // A reversed list scrolls up from zero, and a right-to-left box scrolls left.
+              if (!el.scrollTop && !el.scrollLeft) continue;
               const a = el.clientWidth * el.clientHeight;
               if (a > area) { best = el; area = a; }
             }
@@ -646,15 +657,9 @@ enum KeptPlace {
         }
     }
 
-    static func remember(_ place: String?, for tab: Tab, in browser: Browser) {
-        let open = Set((browser.tabs + browser.parkedTabs).map(\.id))
-        kept = kept.filter { open.contains($0.key) }
-        kept[tab.id] = place
-    }
-
     /// For the woken tab's next document (Tab.arm), from its start.
     static func script(for tab: Tab) -> String? {
-        guard let json = kept[tab.id] else { return nil }
+        guard let json = tab.sleepingPlace else { return nil }
         return """
             (() => {
               try {
@@ -685,7 +690,7 @@ enum KeptPlace {
                   // Moved by the page itself since: its place, not ours.
                   if (placed ? (now[0] !== placed[0] || now[1] !== placed[1]) && (now[0] || now[1])
                              : (now[0] || now[1])) return stop();
-                  if (el.scrollHeight - el.clientHeight < top || el.scrollWidth - el.clientWidth < left) return;
+                  if (el.scrollHeight - el.clientHeight < Math.abs(top) || el.scrollWidth - el.clientWidth < Math.abs(left)) return;
                   el.scrollTop = top; el.scrollLeft = left;
                   placed = [el.scrollTop, el.scrollLeft];
                   // There, and stays there a moment: an app that lays out again may move it back to the top.
@@ -702,8 +707,8 @@ enum KeptPlace {
     /// The woken page committed (Tab.didCommit): its copy goes, and the
     /// answer says the tab should arm again without it.
     static func committed(_ tab: Tab) -> Bool {
-        guard kept[tab.id] != nil, let url = tab.built?.url, url.absoluteString != "about:blank" else { return false }
-        kept[tab.id] = nil
+        guard tab.sleepingPlace != nil, let url = tab.built?.url, url.absoluteString != "about:blank" else { return false }
+        tab.sleepingPlace = nil
         return true
     }
 }

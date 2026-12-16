@@ -549,9 +549,13 @@ final class History: ObservableObject {
         guard !doomed.isEmpty else { return }
         for visit in doomed {
             if let url = URL(string: visit.url) { Favicons.shared.forget(url) }
-            visits[visit.key] = nil
-            forgetText(for: visit.key)
+            if let old = pageText.removeValue(forKey: visit.key) { credit(old, by: -old.weight) }
         }
+        // As in prune(), rebuild the host set once. Publish the completed change
+        // after the remaining pages and their address field weights agree.
+        let removed = Set(doomed.map(\.key))
+        visitedHosts = Set(pageText.values.lazy.map(\.host).filter { !$0.isEmpty })
+        visits = visits.filter { !removed.contains($0.key) }
         save()
     }
 
@@ -771,6 +775,27 @@ final class History: ObservableObject {
         return nil
     }
 
+    /// Where Return goes once the grey ending has finished the field: the
+    /// row it was finished from, at that row's own address, as a click on
+    /// the row goes. "youtube" finished as youtube.com from a visit to
+    /// www.youtube.com went to https://youtube.com and was sent on by the
+    /// site, and YouTube then drew its page as if signed out while a click
+    /// on the same row came in signed in. Nil when no row reads exactly as
+    /// the field does, and the words are taken as an address as before.
+    static func finishedPlace(_ completed: String, among options: [Suggestion]) -> URL? {
+        let text = completed.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return nil }
+        let places = options.filter { $0.kind != .open && $0.kind != .elsewhere && !$0.kind.isCommand && $0.tab == nil }
+        // The order the ending was looked for in: history, then bookmarks.
+        for option in places.filter({ $0.kind != .bookmark }) + places.filter({ $0.kind == .bookmark }) {
+            for (key, target) in endings(of: option) where key.caseInsensitiveCompare(text) == .orderedSame {
+                guard let typed = Address.url(from: key), identity(for: typed) == target else { continue }
+                return option.url
+            }
+        }
+        return nil
+    }
+
     /// What a row can be finished as, and the page that has to come of it.
     /// Its address as shown; and for a www site, the name without the www,
     /// as the field always finished it: "app" still becomes apple.com, and
@@ -928,6 +953,13 @@ final class History: ObservableObject {
     func flush() {
         if let loading { loaded(loading) }
         write(now: true)
+    }
+
+    /// Whatever the file holds, read in now if it is still being read: for
+    /// an export, which must not save a space's history half-loaded (or
+    /// empty, the first time it is asked for).
+    func settleLoad() {
+        if let loading { loaded(loading) }
     }
 
     private func write(now: Bool) {

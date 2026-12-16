@@ -17,10 +17,15 @@ import WebKit
 final class HeldQuestion {
     private let show: () -> Void
     private var drop: (() -> Void)?
+    /// Asked over its page, whichever window that is in now: an alert,
+    /// confirm, prompt or file chooser. Any other is a card of the window
+    /// that held it (see handOverQuestions).
+    let travels: Bool
 
-    init(show: @escaping () -> Void, drop: @escaping () -> Void) {
+    init(show: @escaping () -> Void, drop: @escaping () -> Void, travels: Bool = false) {
         self.show = show
         self.drop = drop
+        self.travels = travels
     }
 
     func present() {
@@ -114,10 +119,11 @@ extension Browser {
     /// in Safari and Chrome: over the tab in front, a prompt() asking for a
     /// password would pass for that page's. A tab closed first gets the
     /// answer a dismissed dialog gives. A peek hidden behind another tab
-    /// (see peekInFront) waits the same way, until it is in front again.
+    /// (see peekInFront), or waiting on a tab that isn't in front, waits the
+    /// same way, until it is in front again.
     @discardableResult
-    func ask(from webView: WKWebView, show: @escaping () -> Void, drop: @escaping () -> Void) -> HeldQuestion? {
-        let known = tabs + parkedTabs + [peekTab].compactMap { $0 }
+    func ask(from webView: WKWebView, travels: Bool = false, show: @escaping () -> Void, drop: @escaping () -> Void) -> HeldQuestion? {
+        let known = tabs + parkedTabs + allPeekPages
         // Questions from tabs that have gone some other way than close(_:).
         for id in heldDialogs.keys where !known.contains(where: { $0.id == id }) {
             heldDialogs.removeValue(forKey: id)?.forEach { $0.dismiss() }
@@ -127,9 +133,30 @@ extension Browser {
             show()
             return nil
         }
-        let question = HeldQuestion(show: show, drop: drop)
+        let question = HeldQuestion(show: show, drop: drop, travels: travels)
         heldDialogs[tab.id, default: []].append(question)
         return question
+    }
+
+    /// A page going to another window with its tab, Move the page to the
+    /// window you're using on (Twins.takeLivePage, handOffLivePages): what
+    /// it asked here, still waiting. An alert, confirm, prompt or file
+    /// chooser goes with it, to be asked over the page there when its tab
+    /// is in front (takeQuestions). Any other, a card of this window's, is
+    /// answered no, as when a page goes out of a pair, and the page may ask
+    /// again where it is.
+    func handOverQuestions(for id: Tab.ID) -> [HeldQuestion] {
+        let held = heldDialogs.removeValue(forKey: id) ?? []
+        for question in held where !question.travels { question.dismiss() }
+        return held.filter(\.travels)
+    }
+
+    /// Questions handed over with a page come to (handOverQuestions), held
+    /// here until its tab is in front, or asked at once if it is.
+    func takeQuestions(_ held: [HeldQuestion], for id: Tab.ID) {
+        guard !held.isEmpty else { return }
+        if activeID == id { return held.forEach { $0.present() } }
+        heldDialogs[id, default: []] += held
     }
 
     func webView(
@@ -138,14 +165,30 @@ extension Browser {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping () -> Void
     ) {
+        // WebKit runs a page and the pages it opened in one process, and an
+        // alert waiting for its answer stops every page in it: Google Meet,
+        // joined from Calendar's Join button, froze, picture and sound, at
+        // Calendar's reminder, held until you went to Calendar's tab. An
+        // alert has no answer to give, so with a call in its process the
+        // page goes on at once; its message is still shown as before.
+        let answered = Dialogs.stopsCall(process: WebProcess.id(of: webView), calls: Self.callProcesses)
+        if answered { completionHandler() }
+        let done: () -> Void = answered ? {} : completionHandler
         if let tab = paneAsking(webView) {
-            return askInPane(tab, frame: frame, message: message, kind: .alert) { _, _ in completionHandler() }
+            return askInPane(tab, frame: frame, message: message, kind: .alert) { _, _ in done() }
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let alert = Dialogs.alert(from: frame, saying: message)
             alert.addButton(withTitle: "OK")
-            Dialogs.show(alert, over: webView) { _ in completionHandler() }
-        }, drop: completionHandler)
+            Dialogs.show(alert, over: webView) { _ in done() }
+        }, drop: done)
+    }
+
+    /// The WebKit processes of the pages on a call (Tab.onCall), in every
+    /// window: a page opened from another window's tab can share its process.
+    static var callProcesses: [pid_t] {
+        Browsers.all.flatMap { $0.tabs + $0.parkedTabs + [$0.peekTab].compactMap { $0 } }
+            .filter(\.onCall).compactMap { $0.built.flatMap(WebProcess.id) }
     }
 
     func webView(
@@ -157,7 +200,7 @@ extension Browser {
         if let tab = paneAsking(webView) {
             return askInPane(tab, frame: frame, message: message, kind: .confirm) { ok, _ in completionHandler(ok) }
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let alert = Dialogs.alert(from: frame, saying: message)
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Cancel")
@@ -179,7 +222,7 @@ extension Browser {
                 completionHandler(ok ? (text ?? "") : nil)
             }
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let alert = Dialogs.alert(from: frame, saying: prompt)
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Cancel")
@@ -216,7 +259,7 @@ extension Browser {
             Dialogs.askedInTest.append("Choose a file (\(frame.securityOrigin.host))")
             return completionHandler(nil)
         }
-        ask(from: webView, show: {
+        ask(from: webView, travels: true, show: {
             let panel = NSOpenPanel()
             panel.canChooseFiles = true
             panel.canChooseDirectories = parameters.allowsDirectories
@@ -309,6 +352,18 @@ extension Browser {
             completionHandler(.performDefaultHandling, nil)
             return
         }
+        // One question for all the page's connections meeting this
+        // certificate at once (TrustAnswers, #2054): this one waits on it if
+        // it is up already, or takes the answer given a moment ago.
+        let asker = tab.id
+        let asks = TrustAnswers.shared.join(excuse, tab: asker) { ok in
+            if ok {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+        }
+        guard asks else { return }
         // Over its own tab only, as a page's own questions are (see ask).
         // Always the same question, whatever the network: a name it could
         // be told to soften the wording for is a name a network in the
@@ -323,13 +378,13 @@ extension Browser {
                 alert.addButton(withTitle: "Continue Anyway")
                 Dialogs.show(alert, over: webView) { answer in
                     guard answer == .alertSecondButtonReturn else {
-                        completionHandler(.cancelAuthenticationChallenge, nil)
+                        TrustAnswers.shared.answer(excuse, tab: asker, ok: false)
                         return
                     }
                     Dialogs.excused.insert(excuse)
-                    completionHandler(.useCredential, URLCredential(trust: trust))
+                    TrustAnswers.shared.answer(excuse, tab: asker, ok: true)
                 }
-            }, drop: { completionHandler(.cancelAuthenticationChallenge, nil) })
+            }, drop: { TrustAnswers.shared.answer(excuse, tab: asker, ok: false) })
         }
         // Wi-Fi that wants a sign-in answers every https name with a
         // certificate of its own, and "can't prove who it is" over google.com
@@ -344,7 +399,7 @@ extension Browser {
         Task { @MainActor in
             if await CaptivePortal.shared.confirm() {
                 tab.failure = "This Wi-Fi needs you to sign in first."
-                completionHandler(.cancelAuthenticationChallenge, nil)
+                TrustAnswers.shared.answer(excuse, tab: asker, ok: false)
             } else {
                 question()
             }
@@ -464,8 +519,13 @@ extension Browser {
         cancelDisplay(for: webView)
         if let asking = certificateTab(for: webView) { dropCertificateAsks(for: asking.id) }
         if let any = anyTab(for: webView) { clearPictureInPicture(for: any) }
-        guard let tab = tab(for: webView) else { return }
+        // A peek's, a small window's and another space's page too
+        // (popupTab), not only this space's row, or those stayed white.
+        guard let tab = popupTab(for: webView) else { return }
         dropQuestions(for: tab.id)
+        // Questions held for when it's shown went with the page; shown later,
+        // a dead page's confirm() would come up over the reloaded one.
+        heldDialogs.removeValue(forKey: tab.id)?.forEach { $0.dismiss() }
         let host = tab.address?.host() ?? ""
         // An extension's page shares its process with the extension's
         // worker: its ports to apps on the Mac went with it.
@@ -475,8 +535,14 @@ extension Browser {
         // On screen, either half of a pair: straight back, a reload beats a
         // white page with a button on it — unless it keeps dying (see
         // recoverFromCrash). Behind another tab: the moment you come back to it.
+        // A small window is on screen whenever it's open, and only the top of
+        // a peek stack in front is; the pages under it and the stacks waiting
+        // on their tabs wait too (followPeek brings one back when it's shown).
+        let onScreen = visibleTabIDs.contains(tab.id)
+            || (anyTab(for: webView) == nil && (tab === peekTab ? peekInFront
+                                                : !allPeekPages.contains { $0 === tab }))
         let outcome: String
-        if visibleTabIDs.contains(tab.id), !tab.isBlank {
+        if onScreen, !tab.isBlank {
             outcome = tab.recoverFromCrash(end) ? "loaded again" : "kept dying, left for Try again"
         } else {
             tab.stale = true
@@ -487,6 +553,14 @@ extension Browser {
 }
 
 enum Dialogs {
+    /// Whether a page waiting on an alert would stop a call: one of the
+    /// pages on a call runs in its WebKit process. A page with no process to
+    /// name stops nothing that can be told.
+    static func stopsCall(process: pid_t?, calls: [pid_t]) -> Bool {
+        guard let process else { return false }
+        return calls.contains(process)
+    }
+
     /// Bad certificates that were accepted, each with its site, for this
     /// launch only. See `excuse`.
     static var excused = Set<String>()

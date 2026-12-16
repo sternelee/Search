@@ -19,6 +19,12 @@ final class Lights: NSObject {
     /// measured from. Down the strip's middle, however tall it is.
     static var centre: CGPoint { CGPoint(x: 26, y: Metrics.strip / 2) }
 
+    /// Hovering over any button or the gaps between them lights the group.
+    static func hoverRect(_ frames: [CGRect]) -> CGRect? {
+        guard let first = frames.first else { return nil }
+        return frames.dropFirst().reduce(first) { $0.union($1) }.insetBy(dx: -2, dy: -2)
+    }
+
     private static var kept: [ObjectIdentifier: Lights] = [:]
 
     /// Starts looking after a window's lights, once. `moved` hears each time
@@ -51,6 +57,18 @@ final class Lights: NSObject {
             return
         }
         kept[ObjectIdentifier(window)] = Lights(window, centreX: centreX, vertical: vertical, drop: drop, moved: moved)
+    }
+
+    /// The spacing AppKit gave `window`'s own three, read at its first
+    /// layout. Nil for a window not kept. Our own three in full screen
+    /// (FullScreenLights) use it: asking the window then finds ours (#2135).
+    /// So `keep` must run before any Row is in the window. Kept after, it
+    /// reads ours and keeps 20. ContentView.setUp (App.swift) does it right:
+    /// `dress` calls `keep` in the same turn it sets `browser.fullScreen`,
+    /// before SwiftUI can lay a Row.
+    static func spacing(in window: NSWindow) -> CGFloat? {
+        guard let lights = kept[ObjectIdentifier(window)], lights.window === window else { return nil }
+        return lights.spacing
     }
 
     static func refresh(_ window: NSWindow?) {

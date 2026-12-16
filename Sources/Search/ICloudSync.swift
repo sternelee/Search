@@ -246,7 +246,7 @@ enum ICloudMerge {
     /// ICloudSyncTests checks these against the types themselves.
     static let known: [Shape: Set<String>] = [
         .pins: ["id", "letter", "home", "title", "name", "listed", "folder", "pair"],
-        .folders: ["id", "name", "parent", "feed"],
+        .folders: ["id", "name", "parent", "feed", "color"],
         .bookmarks: ["id", "title", "url", "children"],
         .spaces: ["id", "name", "colour", "icon", "sharesSignIns", "downloads", "profile", "gradient", "strength"],
         .settings: ["engine", "custom", "suggest", "look"],
@@ -549,10 +549,11 @@ enum ICloudMerge {
         var name: String
         var parent: UUID?
         var feed: URL?
+        var color: Int?
     }
 
     static func forCloud(_ folder: PinFolder) -> CloudFolder {
-        CloudFolder(id: folder.id, name: folder.name, parent: folder.parent, feed: folder.feed)
+        CloudFolder(id: folder.id, name: folder.name, parent: folder.parent, feed: folder.feed, color: folder.color)
     }
 
     /// The folders iCloud has, made this Mac's: each one folded or not as
@@ -600,9 +601,9 @@ enum ICloudMerge {
     }
 
     /// The spaces iCloud has, made this Mac's: each one's downloads folder,
-    /// and whether it has sign-ins of its own (fixed once it is made: a
-    /// store can't change under its open tabs), kept from here; the first
-    /// space never taken away.
+    /// and whether it has sign-ins of its own, kept from here — a Mac's
+    /// sign-ins are its own, and a space signed out or in here stays that
+    /// way on this Mac; the first space never taken away.
     static func adopt(spaces theirs: [Space], local: [Space], home: UUID = Spaces.home(of: Profile.personalID)) -> [Space] {
         var out = theirs.map { space -> Space in
             var space = forCloud(space)

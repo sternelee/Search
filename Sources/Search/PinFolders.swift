@@ -31,6 +31,8 @@ struct PinFolder: Codable, Equatable, Identifiable {
     /// A live folder's posts as last fetched, kept so a launch without the
     /// network still has them.
     var items: [FeedItem]? = nil
+    /// Index in the tab group palette. None is omitted, as in an older file.
+    var color: Int? = nil
 
     var isLive: Bool { feed != nil }
 }
@@ -43,7 +45,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
 }
 
 extension PinFolder {
-    private enum Keys: String, CodingKey { case id, name, parent, collapsed, feed, items }
+    private enum Keys: String, CodingKey { case id, name, parent, collapsed, feed, items, color }
 
     /// Leniently, as TabGroup: a folder saved without its folded state is
     /// an open one, and a parent that doesn't read is the top.
@@ -53,6 +55,7 @@ extension PinFolder {
         name = try c.decode(String.self, forKey: .name)
         parent = try? c.decodeIfPresent(UUID.self, forKey: .parent)
         collapsed = (try? c.decodeIfPresent(Bool.self, forKey: .collapsed)) ?? false
+        color = try? c.decodeIfPresent(Int.self, forKey: .color)
         feed = try? c.decodeIfPresent(URL.self, forKey: .feed)
         items = feed == nil ? nil : (try? c.decodeIfPresent([FeedItem].self, forKey: .items)) ?? nil
     }
@@ -61,9 +64,10 @@ extension PinFolder {
 /// The shape of the folders, worked out: what is drawn, what may go where.
 /// Pure, so the tests can hold it.
 enum PinTree {
-    /// A folder, in a folder, in a folder: no deeper. Arc lets them go on;
-    /// a column 260 points wide does not have the room.
-    static let maxDepth = 3
+    /// Five folders deep, no deeper. Arc lets them go on; at 14 points a
+    /// level, a pin in the fifth still has room for its title in the
+    /// column's 232 points.
+    static let maxDepth = 5
 
     /// One line of the pinned rows: a folder's heading or a pin, with how
     /// far in it is set (0 at the top).
@@ -175,6 +179,29 @@ enum PinTree {
             return pin
         }
         return (kept, moved)
+    }
+
+    /// A folder and every folder inside it.
+    static func subtree(_ id: UUID, in folders: [PinFolder]) -> Set<UUID> {
+        guard folders.contains(where: { $0.id == id }) else { return [] }
+        return Set(folders.map(\.id).filter { $0 == id || ancestors(of: $0, in: folders).contains(id) })
+    }
+
+    /// A folder and everything set in it carried to another space's folders
+    /// (Move Folder to Space): out of `source`, and at the top of `target`
+    /// after its own folders, the folders inside it keeping their places
+    /// under it. Unchanged when `id` isn't in `source`.
+    static func carrying(_ id: UUID, from source: [PinFolder], onto target: [PinFolder])
+        -> (left: [PinFolder], there: [PinFolder]) {
+        let carried = subtree(id, in: source)
+        guard !carried.isEmpty else { return (source, target) }
+        // The root lands at the top: the folder it sat in stays behind.
+        let moved = source.filter { carried.contains($0.id) }.map { folder -> PinFolder in
+            var folder = folder
+            if folder.id == id { folder.parent = nil }
+            return folder
+        }
+        return (source.filter { !carried.contains($0.id) }, target.filter { !carried.contains($0.id) } + moved)
     }
 
     /// The pinned rows as drawn: from the top, each level's folders, each
@@ -399,7 +426,7 @@ enum PinTree {
                         id = same.id
                     } else {
                         id = UUID()
-                        folders.append(PinFolder(id: id, name: inner.title, parent: parent))
+                        folders.append(PinFolder(id: id, name: inner.title, parent: parent, color: inner.color))
                     }
                     take(inner.items, parent: id, depth: depth + 1)
                 }

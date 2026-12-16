@@ -1,18 +1,42 @@
 import Foundation
+import Network
 
-// chrome.proxy.settings, checked.
+// chrome.proxy.settings, acted on.
 //
 // An extension that sets the browser's proxy (Tailchrome, a VPN's, a
 // proxy switcher) used to have the value kept and read back as its own, and
 // nothing else: every page went straight out.
 //
 // WebKit takes a proxy per data store, and only an HTTP CONNECT or SOCKS5
-// one with a fixed address: no PAC script, no rules per host. So what Search
-// can follow is an extension's direct or fixed_servers, with its bypass list.
-// This file reads what an extension sets, refuses when set what Search
-// couldn't follow, so the extension hears so at once, and works out the way
-// out for a connection from the rules. Nothing is routed by them yet, and
-// pages still go straight out: the relay that will carry them comes next.
+// one with a fixed address: no PAC script, no rules per host. So when an
+// extension is in control, every store and every session Search makes is
+// pointed at a relay on this Mac (127.0.0.1, a port of the system's
+// choosing), and the relay reads the extension's rules for each connection
+// — its fixed_servers and bypass list — and goes out directly, through an
+// HTTP proxy with CONNECT, or through a SOCKS5 one, as they say. A proxy
+// that asks for a sign-in (407) isn't answered yet: its 407 is passed on.
+//
+// The proxy set in Settings › Privacy wins over an extension's: someone who
+// typed one in asked for it, and the extension is told the setting is
+// "not_controllable", as Chrome tells it when a policy holds the proxy.
+// Among extensions, the last installed of those that set one is in control,
+// as in Chrome. This Mac itself (localhost, 127.0.0.0/8, ::1) stays
+// direct, as Chrome keeps it, unless the bypass list says "<-loopback>".
+//
+// The relay is a way into whatever the extension's proxy reaches, and
+// 127.0.0.1 is open to every app on this Mac. So WebKit signs in to it
+// with a secret made at each launch, checked before anything else is read,
+// and anything else is turned away with a 407. Its port is its own (no port
+// reuse), so no other process can listen beside it. A private tab's store
+// has a secret of its own, so the relay knows which requests came from
+// one: private tabs go through an extension's proxy only when that
+// extension is let into them, as in Chrome, and the relay turns a private
+// tab's request away (403) otherwise. While the relay isn't listening (at
+// launch, or if it can't), stores are pointed at a port that refuses: a
+// VPN's rules are never gone around.
+//
+// A video call is not carried: WebRTC sends its own traffic over UDP, and
+// Settings says so.
 
 /// One way out for a connection, as a PAC result or fixed_servers names it.
 enum ProxyRoute: Equatable {
@@ -54,8 +78,20 @@ enum ProxyRoute: Equatable {
             port = p
             host = String(host[..<colon])
         }
-        guard !host.isEmpty else { return nil }
+        guard usable(host: host) else { return nil }
         return (host, port)
+    }
+
+    /// A host is a name or an address, nothing else: no space, slash or @,
+    /// and no longer than a name can be.
+    static func usable(host: String) -> Bool {
+        !host.isEmpty && host.utf8.count <= 255 && !host.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "@" })
+    }
+
+    /// "host", "host:8080" or "[::1]:8080": the port left out when it is
+    /// the one the scheme implies.
+    static func authority(_ host: String, _ port: UInt16, implied: UInt16? = nil) -> String {
+        (host.contains(":") ? "[\(host)]" : host) + (port == implied ? "" : ":\(port)")
     }
 }
 
@@ -94,7 +130,7 @@ struct ExtensionProxyRules: @unchecked Sendable {
                 // another one; a host is a name or an address, nothing else.
                 let given = entry["port"].map { ($0 as? NSNumber)?.intValue ?? -1 }
                 if let given, !(1...65535).contains(given) { return nil }
-                guard host.utf8.count <= 255, !host.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "@" }) else { return nil }
+                guard ProxyRoute.usable(host: host) else { return nil }
                 switch scheme {
                 case "http": return .http(host, UInt16(given ?? 80))
                 case "socks5": return .socks5(host, UInt16(given ?? 1080))
@@ -123,15 +159,11 @@ struct ExtensionProxyRules: @unchecked Sendable {
     }
 
     /// Checks a value chrome.proxy.settings.set is given, before it is
-    /// kept. Until Search routes an extension's proxy, fixed_servers is
-    /// refused too, even a well-formed one: kept, the extension would believe
-    /// its pages go through its proxy while they go straight out. "system",
-    /// "auto_detect" and "direct" are accepted as before (what Search does
-    /// anyway); anything else refused by read(_:) stays refused.
+    /// kept: what read(_:) refuses is refused. fixed_servers is followed
+    /// now, so a well-formed one is kept, as "system", "auto_detect" and
+    /// "direct" are.
     static func checkWhenSet(_ value: Any?) throws {
-        if case .fixed? = try read(value)?.kind {
-            throw Refused(why: "Search doesn't route an extension's proxy yet.")
-        }
+        _ = try read(value)
     }
 
     /// The ways out for one connection, in the order to try them. `url` is
@@ -142,9 +174,19 @@ struct ExtensionProxyRules: @unchecked Sendable {
             return [.direct]
         case .fixed(let single, let http, let https, let fallback, let bypass):
             if Self.bypassed(host, by: bypass) { return [.direct] }
-            let secure = url.lowercased().hasPrefix("https:")
-            let chosen = single ?? (secure ? https : http) ?? fallback
-            return [chosen ?? .direct]
+            if let single { return [single] }
+            let plain = http ?? fallback, secure = https ?? fallback
+            // A CONNECT doesn't say its scheme, only its port: what goes
+            // through it may be http or https whatever the port. So when
+            // the two ways differ, the one that is set is taken, never
+            // direct; with both set, an http:// address (a CONNECT to port
+            // 80) is http's, port 443 https's, and any other port refused.
+            if plain == secure { return [plain ?? .direct] }
+            guard let plain else { return [secure!] }
+            guard let secure else { return [plain] }
+            let address = URLComponents(string: url)
+            if address?.scheme == "http" { return [plain] }
+            return (address?.port ?? 443) == 443 ? [secure] : []
         }
     }
 
@@ -153,6 +195,9 @@ struct ExtensionProxyRules: @unchecked Sendable {
     /// or port on an entry is ignored rather than making it match nothing.
     static func bypassed(_ rawHost: String, by list: [String]) -> Bool {
         let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        // This Mac itself stays direct, as Chrome keeps it, unless the list
+        // says "<-loopback>".
+        if !list.contains(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "<-loopback>" }), loopback(host) { return true }
         for raw in list {
             var entry = raw.trimmingCharacters(in: .whitespaces).lowercased()
             if entry == "<local>" { if !host.contains(".") && !host.contains(":") { return true }; continue }
@@ -168,6 +213,11 @@ struct ExtensionProxyRules: @unchecked Sendable {
             if entry.hasPrefix("*."), host == String(entry.dropFirst(2)) { return true }
         }
         return false
+    }
+
+    /// localhost, a name under .localhost, 127.0.0.0/8 or ::1.
+    static func loopback(_ host: String) -> Bool {
+        host == "localhost" || host.hasSuffix(".localhost") || CIDR("127.0.0.0/8")!.contains(host) || CIDR("::1/128")!.contains(host)
     }
 
     /// Shell-style * and ? against a whole string, as a bypass entry's wildcards read.
@@ -216,5 +266,461 @@ struct ExtensionProxyRules: @unchecked Sendable {
             }
             return true
         }
+    }
+}
+
+// MARK: - the relay
+
+/// A sign-in sent in a Proxy-Authorization header: WebKit's to the relay.
+struct ProxyCredentials: Equatable, Sendable {
+    let username: String
+    let password: String
+
+    var header: String {
+        "Proxy-Authorization: Basic " + Data("\(username):\(password)".utf8).base64EncodedString()
+    }
+}
+
+/// The proxy every store and session is pointed at while an extension holds
+/// the proxy. It speaks just enough HTTP to read where a connection is for
+/// — CONNECT host:port — then asks the rules and joins the two ends.
+final class ExtensionProxyRelay: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "search.proxy-relay")
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var current: ExtensionProxyRules?
+    private var live: [ObjectIdentifier: NWConnection] = [:]
+    /// Connections that haven't signed in yet, oldest first, with when
+    /// each came.
+    private var waiting: [(connection: NWConnection, since: Date)] = []
+    /// How long a connection has to send its request. WebKit sends it at
+    /// once; anyone else on this Mac who connects and says nothing is let
+    /// go after this.
+    var headTime: TimeInterval = 10
+    /// Each connection not yet signed in holds a file descriptor, and anyone
+    /// on this Mac may open them. Past `mostWaiting`, a newcomer lets go of
+    /// the ones that have said nothing for `silentFor`: WebKit's request
+    /// comes at once, so a burst of its own (a page with many hosts, tabs
+    /// coming back) is never cut short. Past `mostAtAll`, a newcomer is
+    /// turned away, so whoever opens them faster than that can't run Search
+    /// out of file descriptors either.
+    var mostWaiting = 64
+    var mostAtAll = 512
+    var silentFor: TimeInterval = 1
+    /// What WebKit signs in to the relay with (see the top of this file):
+    /// one secret for ordinary tabs, one for private tabs.
+    static let username = "search"
+    let secret = UUID().uuidString
+    let privateSecret = UUID().uuidString
+    private var lettingPrivate = false
+
+    /// Whether the extension in control is let into private tabs: if not,
+    /// a request signed in with the private tabs' secret is turned away.
+    var privateLetIn: Bool {
+        get { lock.withLock { lettingPrivate } }
+        set { lock.withLock { lettingPrivate = newValue } }
+    }
+
+    var rules: ExtensionProxyRules? {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
+    }
+
+    /// Which of Search's own sign-ins a request carries: false for an
+    /// ordinary tab's, true for a private tab's, nil for neither.
+    func signedIn(_ head: Data) -> Bool? {
+        let text = String(decoding: head, as: UTF8.self)
+        for line in text.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("proxy-authorization:") {
+            let given = "Proxy-Authorization: " + line.dropFirst("proxy-authorization:".count).trimmingCharacters(in: .whitespaces)
+            if Self.same(given, ProxyCredentials(username: Self.username, password: secret).header) { return false }
+            if Self.same(given, ProxyCredentials(username: Self.username, password: privateSecret).header) { return true }
+        }
+        return nil
+    }
+
+    /// Compared byte for byte without stopping at the first difference, so
+    /// how long a wrong guess takes says nothing about the secret.
+    static func same(_ a: String, _ b: String) -> Bool {
+        let (x, y) = (Array(a.utf8), Array(b.utf8))
+        guard x.count == y.count else { return false }
+        return zip(x, y).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    /// Starts listening on 127.0.0.1 and says the port once it is known.
+    func start(ready: @escaping @Sendable (UInt16?) -> Void) {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        guard let listener = try? NWListener(using: parameters) else { ready(nil); return }
+        self.listener = listener
+        let told = Once()
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: told.run { ready(listener.port?.rawValue) }
+            case .failed, .cancelled: told.run { ready(nil) }
+            default: break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        listener.start(queue: queue)
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        let open = lock.withLock { () -> [NWConnection] in
+            defer { live = [:]; waiting = [] }
+            return Array(live.values)
+        }
+        open.forEach { $0.cancel() }
+    }
+
+    private func hold(_ connection: NWConnection) {
+        lock.withLock { live[ObjectIdentifier(connection)] = connection }
+    }
+
+    private func drop(_ connection: NWConnection) {
+        lock.withLock {
+            live[ObjectIdentifier(connection)] = nil
+            waiting.removeAll { $0.connection === connection }
+        }
+        connection.cancel()
+    }
+
+    /// How many connections haven't signed in yet.
+    var waitingCount: Int { lock.withLock { waiting.count } }
+
+    /// Answers the client with a status of the relay's own and lets it go.
+    private func refuse(_ client: NWConnection, _ status: String, also: String = "") async {
+        try? await client.sendAll(Data("HTTP/1.1 \(status)\r\n\(also)Connection: close\r\nContent-Length: 0\r\n\r\n".utf8))
+        drop(client)
+    }
+
+    private func accept(_ client: NWConnection) {
+        let now = Date()
+        let (welcome, silent) = lock.withLock { () -> (Bool, [NWConnection]) in
+            var silent: [NWConnection] = []
+            while waiting.count >= mostWaiting, let oldest = waiting.first, now.timeIntervalSince(oldest.since) >= silentFor {
+                silent.append(waiting.removeFirst().connection)
+            }
+            guard waiting.count < mostAtAll else { return (false, silent) }
+            waiting.append((client, now))
+            return (true, silent)
+        }
+        silent.forEach(drop)
+        guard welcome else { client.cancel(); return }
+        hold(client)
+        client.start(queue: queue)
+        Task { await self.serve(client) }
+    }
+
+    /// One request's head, read.
+    struct Head {
+        let method: String
+        let host: String
+        let port: UInt16
+        /// What the rules are given.
+        let url: String
+
+        /// CONNECT only: WebKit asks for every page through a proxy with a
+        /// tunnel, http:// ones too. A plain request with its full address
+        /// is not read, so it is answered 400.
+        static func read(_ data: Data) -> Head? {
+            guard let text = String(data: data, encoding: .isoLatin1) else { return nil }
+            let lines = text.components(separatedBy: "\r\n")
+            let request = lines.first?.split(separator: " ").map(String.init) ?? []
+            guard request.count == 3, ["HTTP/1.1", "HTTP/1.0"].contains(request[2]) else { return nil }
+            let method = request[0].uppercased(), target = request[1]
+            guard method == "CONNECT", let (host, port) = ProxyRoute.hostPort(target, defaultPort: 443) else { return nil }
+            let implied: UInt16 = port == 80 ? 80 : 443
+            let url = (port == 80 ? "http://" : "https://") + ProxyRoute.authority(host, port, implied: implied) + "/"
+            return Head(method: method, host: host, port: port, url: url)
+        }
+    }
+
+    private func serve(_ client: NWConnection) async {
+        // A client that opens a connection and says nothing is let go.
+        let said = Once()
+        queue.asyncAfter(deadline: .now() + headTime) { [weak self] in said.run { self?.drop(client) } }
+        let read = try? await client.readHead()
+        said.run {}
+        guard let (headData, rest) = read else {
+            await refuse(client, "400 Bad Request")
+            return
+        }
+        // The sign-in comes first: a stranger hears 407 whatever it sent.
+        guard let inPrivate = signedIn(headData) else {
+            await refuse(client, "407 Proxy Authentication Required", also: "Proxy-Authenticate: Basic realm=\"Search\"\r\n")
+            return
+        }
+        // A private tab's store is only given the relay when the extension
+        // is let into private tabs; one that comes anyway is turned away.
+        if inPrivate, !privateLetIn {
+            await refuse(client, "403 Forbidden")
+            return
+        }
+        lock.withLock { waiting.removeAll { $0.connection === client } }
+        guard let head = Head.read(headData) else {
+            await refuse(client, "400 Bad Request")
+            return
+        }
+        // No rules is no way out, not direct: the relay is only listened to
+        // while an extension's proxy is followed.
+        let routes = await rules?.routes(url: head.url, host: head.host) ?? []
+        // A plain http:// page (port 80) goes to an HTTP proxy through a
+        // tunnel with CONNECT, like any other port, not as Chrome sends it.
+        // Some HTTP proxies refuse CONNECT to port 80; such a page then
+        // gets a 502.
+        var upstream: NWConnection?
+        var refusal = "502 Bad Gateway"
+        for route in routes {
+            do {
+                upstream = try await open(route, to: head)
+                break
+            } catch let error as Refusal {
+                refusal = error.status
+            } catch {
+                continue
+            }
+        }
+        guard let upstream else {
+            await refuse(client, refusal)
+            return
+        }
+        hold(upstream)
+        do {
+            try await client.sendAll(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+            if !rest.isEmpty { try await upstream.sendAll(rest) }
+        } catch {
+            drop(client); drop(upstream)
+            return
+        }
+        join(client, upstream)
+    }
+
+    /// A proxy's answer the client should see instead of a 502: a proxy
+    /// that wants a sign-in is a 407.
+    struct Refusal: Error { let status: String }
+
+    private func open(_ route: ProxyRoute, to head: Head) async throws -> NWConnection {
+        switch route {
+        case .direct:
+            let connection = NWConnection(to: try Self.endpoint(head.host, head.port), using: .tcp)
+            do { try await connection.ready(on: queue) } catch { connection.cancel(); throw error }
+            return connection
+        case .socks5(let host, let port):
+            let connection = NWConnection(to: try Self.endpoint(host, port), using: .tcp)
+            do {
+                try await connection.ready(on: queue)
+                try await answered(connection) { try await Self.socks5(connection, to: head.host, port: head.port) }
+                return connection
+            } catch {
+                connection.cancel()
+                throw error
+            }
+        case .http(let host, let port):
+            let target = ProxyRoute.authority(head.host, head.port)
+            let connection = NWConnection(to: try Self.endpoint(host, port), using: .tcp)
+            do {
+                try await connection.ready(on: queue)
+                var answer = Data()
+                try await answered(connection) {
+                    try await connection.sendAll(Data("CONNECT \(target) HTTP/1.1\r\nHost: \(target)\r\n\r\n".utf8))
+                    (answer, _) = try await connection.readHead()
+                }
+                let status = Self.status(answer)
+                if (200..<300).contains(status) { return connection }
+                connection.cancel()
+                // Nobody is asked for a sign-in: the proxy's 407 is passed on.
+                throw Refusal(status: status == 407 ? "407 Proxy Authentication Required" : "502 Bad Gateway")
+            } catch {
+                connection.cancel()
+                throw error
+            }
+        }
+    }
+
+    /// A proxy that takes the connection and then says nothing would hold
+    /// the page, and both connections, for good. It has as long to answer
+    /// as a client has to ask; past that it is let go and the route fails.
+    private func answered(_ connection: NWConnection, _ talk: () async throws -> Void) async throws {
+        let late = Once()
+        queue.asyncAfter(deadline: .now() + headTime) { late.run { connection.cancel() } }
+        try await talk()
+        var inTime = false
+        late.run { inTime = true }
+        guard inTime else { throw NWConnection.Closed() }
+    }
+
+    /// Where a connection goes. Port 0, which Network reads as any port,
+    /// is refused, never swapped for another.
+    static func endpoint(_ host: String, _ port: UInt16) throws -> NWEndpoint {
+        guard port > 0, let port = NWEndpoint.Port(rawValue: port) else { throw Refusal(status: "502 Bad Gateway") }
+        return .hostPort(host: .init(host), port: port)
+    }
+
+    static func status(_ head: Data) -> Int {
+        let line = String(data: head.prefix(64), encoding: .isoLatin1)?.split(separator: "\r\n").first ?? ""
+        let parts = line.split(separator: " ")
+        return parts.count >= 2 ? Int(parts[1]) ?? 0 : 0
+    }
+
+    /// RFC 1928, no sign-in, the name sent as it is so the proxy resolves it.
+    static func socks5(_ connection: NWConnection, to host: String, port: UInt16) async throws {
+        try await connection.sendAll(Data([5, 1, 0]))
+        let greeting = try await connection.readExactly(2)
+        guard greeting == Data([5, 0]) else { throw Refusal(status: "502 Bad Gateway") }
+        var request = Data([5, 1, 0])
+        if let address = ExtensionProxyRules.CIDR.address(host) {
+            request.append(address.count == 4 ? 1 : 4)
+            request.append(contentsOf: address)
+        } else {
+            let name = Array(host.utf8)
+            guard name.count < 256 else { throw Refusal(status: "502 Bad Gateway") }
+            request.append(3)
+            request.append(UInt8(name.count))
+            request.append(contentsOf: name)
+        }
+        request.append(UInt8(port >> 8))
+        request.append(UInt8(port & 0xff))
+        try await connection.sendAll(request)
+        let reply = try await connection.readExactly(4)
+        guard reply[reply.startIndex] == 5, reply[reply.startIndex + 1] == 0 else { throw Refusal(status: "502 Bad Gateway") }
+        switch reply[reply.startIndex + 3] {
+        case 1: _ = try await connection.readExactly(4 + 2)
+        case 4: _ = try await connection.readExactly(16 + 2)
+        case 3:
+            let length = try await connection.readExactly(1)
+            _ = try await connection.readExactly(Int(length[length.startIndex]) + 2)
+        default: throw Refusal(status: "502 Bad Gateway")
+        }
+    }
+
+    /// Both ways at once until both ends are done; an end that closes is
+    /// passed on as a close, so a request that ends with its sender's half
+    /// still gets its answer.
+    private func join(_ a: NWConnection, _ b: NWConnection) {
+        let finished = Finished(count: 2) { [weak self] in self?.drop(a); self?.drop(b) }
+        pump(from: a, to: b, done: finished)
+        pump(from: b, to: a, done: finished)
+    }
+
+    private final class Finished: @unchecked Sendable {
+        private let lock = NSLock()
+        private var left: Int
+        private let then: () -> Void
+        init(count: Int, then: @escaping () -> Void) { left = count; self.then = then }
+        func one() { if lock.withLock({ left -= 1; return left == 0 }) { then() } }
+        func all() { if lock.withLock({ defer { left = 0 }; return left > 0 }) { then() } }
+    }
+
+    private func pump(from source: NWConnection, to sink: NWConnection, done: Finished) {
+        source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, complete, error in
+            if let data, !data.isEmpty {
+                sink.send(content: data, completion: .contentProcessed { sent in
+                    if sent != nil { done.all(); return }
+                    if complete { sink.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent); done.one(); return }
+                    self?.pump(from: source, to: sink, done: done)
+                })
+                return
+            }
+            if error != nil { done.all(); return }
+            if complete {
+                sink.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent)
+                done.one()
+                return
+            }
+            self?.pump(from: source, to: sink, done: done)
+        }
+    }
+}
+
+// MARK: - NWConnection, awaited
+
+extension NWConnection {
+    struct Closed: Error {}
+
+    /// How many local port clashes one connection gets past.
+    private final class Clashes: @unchecked Sendable {
+        private let lock = NSLock()
+        private var left = 3
+        func another() -> Bool { lock.withLock { left -= 1; return left >= 0 } }
+    }
+
+    /// Starts the connection and waits until it can be used, or 15 s.
+    /// "Address already in use" is the local port the system picked being
+    /// taken for the same two ends, so it is tried again (a few times) from
+    /// another; any other wait is a failure.
+    func ready(on queue: DispatchQueue) async throws {
+        let once = Once()
+        let clashes = Clashes()
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready: once.run { done.resume() }
+                case .failed(let error): once.run { done.resume(throwing: error) }
+                case .waiting(.posix(.EADDRINUSE)) where clashes.another(): self?.restart()
+                case .waiting(let error): once.run { done.resume(throwing: error) }
+                case .cancelled: once.run { done.resume(throwing: Closed()) }
+                default: break
+                }
+            }
+            start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+                once.run { done.resume(throwing: Closed()) }
+                self?.stateUpdateHandler = nil
+            }
+        }
+    }
+
+    func sendAll(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            send(content: data, completion: .contentProcessed { error in
+                if let error { done.resume(throwing: error) } else { done.resume() }
+            })
+        }
+    }
+
+    func receiveSome() async throws -> Data? {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Data?, Error>) in
+            receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, complete, error in
+                if let data, !data.isEmpty { done.resume(returning: data); return }
+                if let error { done.resume(throwing: error); return }
+                done.resume(returning: complete ? nil : Data())
+            }
+        }
+    }
+
+    func readExactly(_ count: Int) async throws -> Data {
+        guard count > 0 else { return Data() }
+        return try await withCheckedThrowingContinuation { (done: CheckedContinuation<Data, Error>) in
+            receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
+                if let data, data.count == count { done.resume(returning: data); return }
+                done.resume(throwing: error ?? Closed())
+            }
+        }
+    }
+
+    /// An HTTP head up to its blank line, and whatever came after it in the
+    /// same read. 64 KB at most: anything longer is no proxy request.
+    func readHead() async throws -> (Data, Data) {
+        var buffer = Data()
+        let end = Data("\r\n\r\n".utf8)
+        while buffer.count < 64 * 1024 {
+            guard let more = try await receiveSome() else { throw Closed() }
+            buffer.append(more)
+            if let found = buffer.range(of: end) {
+                return (buffer.subdata(in: buffer.startIndex..<found.upperBound), buffer.subdata(in: found.upperBound..<buffer.endIndex))
+            }
+        }
+        throw Closed()
+    }
+}
+
+/// Runs its work once, whichever of several callbacks comes first.
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func run(_ work: () -> Void) {
+        if lock.withLock({ defer { done = true }; return !done }) { work() }
     }
 }

@@ -19,6 +19,12 @@ enum PinRowLine: Identifiable {
         }
     }
 
+    var depth: Int {
+        switch self {
+        case .folder(_, let depth), .pin(_, let depth), .item(_, _, let depth): depth
+        }
+    }
+
     /// For the bench: what it is, how far in, and what it says.
     @MainActor var described: [Any] {
         switch self {
@@ -150,6 +156,15 @@ extension Browser {
         savePinFolders(folders)
     }
 
+    func setPinFolderColor(_ id: UUID, to index: Int) {
+        guard Spaces.colours.indices.contains(index) else { return }
+        var folders = pinFolders
+        let color = index == 0 ? nil : index
+        guard let at = folders.firstIndex(where: { $0.id == id }), folders[at].color != color else { return }
+        folders[at].color = color
+        savePinFolders(folders)
+    }
+
     /// Folded or opened, here and in every window.
     func setPinFolderFolded(_ id: UUID, _ folded: Bool) {
         var folders = pinFolders
@@ -166,19 +181,7 @@ extension Browser {
     /// All folder IDs in the subtree rooted at `id` (the folder itself plus
     /// every nested subfolder inside it).
     func pinFolderSubtree(_ id: UUID) -> Set<UUID> {
-        let folders = pinFolders
-        var ids: Set<UUID> = [id]
-        var grew = true
-        while grew {
-            grew = false
-            for folder in folders where !ids.contains(folder.id) {
-                if let parent = folder.parent, ids.contains(parent) {
-                    ids.insert(folder.id)
-                    grew = true
-                }
-            }
-        }
-        return ids
+        PinTree.subtree(id, in: pinFolders).union([id])
     }
 
     /// Whether `id` or any nested subfolder inside it currently holds a pinned tab.
